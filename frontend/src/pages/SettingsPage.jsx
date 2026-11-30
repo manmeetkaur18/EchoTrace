@@ -102,7 +102,7 @@ export default function SettingsPage({ isBackendOnline, onRefreshHealth }) {
           <div>
             <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>Resolved API URL</span>
             <p className="font-mono" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-primary)', marginTop: 4 }}>
-              {API_BASE_URL}
+              {API_BASE_URL || 'Same-origin (Vite Proxy → :8000)'}
             </p>
           </div>
 

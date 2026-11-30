@@ -5,14 +5,21 @@
 
 function getApiBaseUrl() {
   const envUrl = import.meta.env.VITE_API_BASE_URL;
-  if (typeof window !== 'undefined' && window.location && window.location.hostname) {
-    const host = window.location.hostname;
-    // When accessing via LAN IP (e.g. 192.168.x.x), dynamically align API host with frontend host
-    if (host !== 'localhost' && host !== '127.0.0.1') {
-      return `http://${host}:8000`;
-    }
+  if (envUrl) {
+    return envUrl.replace(/\/+$/, '');
   }
-  return (envUrl || 'http://localhost:8000').replace(/\/+$/, '');
+  // When running in browser on dev server (port 5173) or same-origin,
+  // return empty string so requests use the Vite reverse proxy.
+  // This completely eliminates CORS issues and LAN/IP routing mismatch.
+  if (typeof window !== 'undefined' && window.location) {
+    const port = window.location.port;
+    if (port === '5173' || !port) {
+      return '';
+    }
+    const host = window.location.hostname;
+    return `http://${host}:8000`;
+  }
+  return 'http://localhost:8000';
 }
 
 const API_BASE_URL = getApiBaseUrl();
@@ -41,10 +48,16 @@ export async function uploadMediaFile(file) {
   const formData = new FormData();
   formData.append('file', file);
 
-  const res = await fetch(`${API_BASE_URL}/media/upload?async_process=true`, {
-    method: 'POST',
-    body: formData,
-  });
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}/media/upload?async_process=true`, {
+      method: 'POST',
+      body: formData,
+    });
+  } catch (netErr) {
+    console.error('Upload fetch failed:', netErr);
+    throw new Error('Connection failed while uploading media. Please ensure the backend is running and the file is under 100 MB.');
+  }
 
   if (!res.ok) {
     let errDetail = 'Failed to upload media';
@@ -62,11 +75,17 @@ export async function uploadMediaFile(file) {
  * Ingests media from a direct audio/video URL or podcast RSS feed.
  */
 export async function ingestMediaUrl(url, requestedEpisode = null) {
-  const res = await fetch(`${API_BASE_URL}/media/url?async_process=true`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, requested_episode: requestedEpisode }),
-  });
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}/media/url?async_process=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, requested_episode: requestedEpisode }),
+    });
+  } catch (netErr) {
+    console.error('URL ingest fetch failed:', netErr);
+    throw new Error('Connection failed while requesting URL ingestion.');
+  }
 
   if (!res.ok) {
     let errDetail = 'Failed to ingest URL';

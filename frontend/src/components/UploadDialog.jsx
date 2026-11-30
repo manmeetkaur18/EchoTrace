@@ -1,19 +1,18 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef } from 'react';
 import { Upload, Link2, X, Loader2, AlertTriangle, FileAudio, FileVideo, Rss } from 'lucide-react';
 import { uploadMediaFile, ingestMediaUrl } from '../api';
 import { useToast } from '../contexts/ToastContext';
 
-const ACCEPTED_TYPES = [
-  'audio/mpeg', 'audio/mp4', 'audio/wav', 'audio/ogg', 'audio/flac', 'audio/webm',
-  'video/mp4', 'video/webm', 'video/quicktime', 'video/x-msvideo', 'video/x-matroska',
-];
-const MAX_SIZE_MB = 500;
+// Exact formats supported by backend ingestion pipeline and FFmpeg demuxer
+const ALLOWED_EXTENSIONS = ['.mp4', '.mp3', '.wav', '.m4a'];
+const MAX_SIZE_MB = 100;
+const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 
 function isYouTubeOrTED(urlStr) {
   try {
     const url = new URL(urlStr);
-    const h = url.hostname.replace(/^www\./, '');
-    return h === 'youtube.com' || h === 'youtu.be' || h === 'ted.com';
+    const h = url.hostname.replace(/^www\./, '').toLowerCase();
+    return h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtu.be' || h === 'ted.com' || h.endsWith('.ted.com');
   } catch {
     return false;
   }
@@ -22,14 +21,20 @@ function isYouTubeOrTED(urlStr) {
 function guessUrlType(urlStr) {
   try {
     const url = new URL(urlStr);
-    const h = url.hostname.replace(/^www\./, '');
-    if (h === 'youtube.com' || h === 'youtu.be' || h === 'ted.com') return 'blocked';
+    const h = url.hostname.replace(/^www\./, '').toLowerCase();
+    if (h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtu.be' || h === 'ted.com') return 'blocked';
     const path = url.pathname.toLowerCase();
     if (path.endsWith('.xml') || path.endsWith('/feed') || path.includes('rss') || path.includes('feed')) return 'rss';
     return 'direct';
   } catch {
     return 'direct';
   }
+}
+
+function getFileExtension(filename) {
+  if (!filename || typeof filename !== 'string') return '';
+  const idx = filename.lastIndexOf('.');
+  return idx !== -1 ? filename.slice(idx).toLowerCase() : '';
 }
 
 export default function UploadDialog({ open, onClose, onUploadSuccess }) {
@@ -63,18 +68,32 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
   };
 
   const validateFile = (file) => {
-    if (!ACCEPTED_TYPES.includes(file.type)) {
-      return `Unsupported format: ${file.type || 'unknown'}. Please upload an audio or video file.`;
+    if (!file) return 'Please select a file to upload.';
+    const ext = getFileExtension(file.name);
+
+    if (!ext || !ALLOWED_EXTENSIONS.includes(ext)) {
+      return `Unsupported format '${ext || 'unknown'}'. EchoTrace supports MP4 video, and MP3, WAV, M4A audio.`;
     }
-    if (file.size > MAX_SIZE_MB * 1024 * 1024) {
-      return `File is too large (max ${MAX_SIZE_MB} MB).`;
+
+    if (file.size > MAX_SIZE_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      return `File size (${sizeMb} MB) exceeds the ${MAX_SIZE_MB} MB limit. Please upload a file under ${MAX_SIZE_MB} MB.`;
     }
+
+    if (file.size === 0) {
+      return 'The selected file is empty (0 bytes).';
+    }
+
     return null;
   };
 
   const selectFile = (file) => {
     const err = validateFile(file);
-    if (err) { setFileError(err); setSelectedFile(null); return; }
+    if (err) {
+      setFileError(err);
+      setSelectedFile(null);
+      return;
+    }
     setFileError('');
     setSelectedFile(file);
   };
@@ -82,13 +101,14 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
   const onDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
-    const file = e.dataTransfer.files[0];
+    const file = e.dataTransfer.files?.[0];
     if (file) selectFile(file);
   };
 
   const handleFileSubmit = async () => {
     if (!selectedFile) return;
     setIsUploading(true);
+    setFileError('');
     try {
       const result = await uploadMediaFile(selectedFile);
       addToast(`Upload started: ${selectedFile.name}`, 'success');
@@ -96,8 +116,9 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
       onClose();
       onUploadSuccess(result.recording_id);
     } catch (err) {
-      setFileError(err.message || 'Upload failed');
-      addToast('Upload failed. Please try again.', 'error');
+      const msg = err.message || 'Upload failed';
+      setFileError(msg);
+      addToast(msg, 'error');
     } finally {
       setIsUploading(false);
     }
@@ -107,7 +128,7 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
     const trimmed = urlValue.trim();
     if (!trimmed) { setUrlError('Please enter a URL.'); return; }
     if (isYouTubeOrTED(trimmed)) {
-      setUrlError('YouTube and TED URLs are not supported due to their terms of service. Please use direct audio/video file URLs or podcast RSS feeds.');
+      setUrlError('Direct YouTube and TED downloading is restricted. Please provide a direct MP4, MP3, WAV, M4A file URL or podcast RSS feed.');
       return;
     }
     setUrlError('');
@@ -120,14 +141,16 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
       onClose();
       onUploadSuccess(result.recording_id);
     } catch (err) {
-      setUrlError(err.message || 'Ingestion failed');
-      addToast('URL ingestion failed. Please try again.', 'error');
+      const msg = err.message || 'Ingestion failed';
+      setUrlError(msg);
+      addToast(msg, 'error');
     } finally {
       setIsUploading(false);
     }
   };
 
   const urlType = urlValue.trim() ? guessUrlType(urlValue.trim()) : null;
+  const isVideoFile = selectedFile && (getFileExtension(selectedFile.name) === '.mp4' || selectedFile.type?.startsWith('video'));
 
   return (
     <div
@@ -174,7 +197,7 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
               >
                 <div className="drop-zone-icon">
                   {selectedFile
-                    ? (selectedFile.type.startsWith('video') ? <FileVideo size={22} /> : <FileAudio size={22} />)
+                    ? (isVideoFile ? <FileVideo size={22} color="var(--color-accent-fg)" /> : <FileAudio size={22} color="var(--color-accent-fg)" />)
                     : <Upload size={22} />}
                 </div>
                 {selectedFile ? (
@@ -192,21 +215,21 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
                       Drop file here or click to browse
                     </p>
                     <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-                      Supports MP3, MP4, WAV, OGG, FLAC, WebM, MOV — up to {MAX_SIZE_MB} MB
+                      Supports MP4 video, and MP3, WAV, M4A audio — up to {MAX_SIZE_MB} MB
                     </p>
                   </>
                 )}
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept={ACCEPTED_TYPES.join(',')}
+                  accept=".mp4,.mp3,.wav,.m4a,video/mp4,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a"
                   style={{ display: 'none' }}
-                  onChange={e => { if (e.target.files[0]) selectFile(e.target.files[0]); }}
+                  onChange={e => { if (e.target.files?.[0]) selectFile(e.target.files[0]); }}
                 />
               </div>
 
               {fileError && (
-                <div className="alert alert-danger">
+                <div className="alert alert-danger animate-fade-up">
                   <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                   <div className="alert-body">
                     <p className="alert-message">{fileError}</p>
@@ -220,7 +243,7 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
                     Clear
                   </button>
                   <button className="btn btn-primary" onClick={handleFileSubmit} disabled={isUploading}>
-                    {isUploading ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Uploading…</> : <><Upload size={14} /> Upload</>}
+                    {isUploading ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Uploading…</> : <><Upload size={14} /> Upload Video</>}
                   </button>
                 </div>
               )}
@@ -236,7 +259,7 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
                 <input
                   className="input"
                   type="url"
-                  placeholder="https://example.com/episode.mp3"
+                  placeholder="https://example.com/recording.mp4 or podcast RSS"
                   value={urlValue}
                   onChange={e => { setUrlValue(e.target.value); setUrlError(''); }}
                   disabled={isUploading}
@@ -247,11 +270,11 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
                   </p>
                 )}
                 {urlType === 'blocked' && (
-                  <div className="alert alert-warning">
+                  <div className="alert alert-warning animate-fade-up">
                     <AlertTriangle size={14} style={{ flexShrink: 0 }} />
                     <div className="alert-body">
                       <p className="alert-title">YouTube & TED not supported</p>
-                      <p className="alert-message">These platforms prohibit automated downloads. Use a direct audio/video URL or podcast RSS feed instead.</p>
+                      <p className="alert-message">Direct downloads are restricted by platform policy. Please use a direct MP4, MP3, WAV, M4A URL or podcast RSS feed.</p>
                     </div>
                   </div>
                 )}
@@ -274,7 +297,7 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
               )}
 
               {urlError && (
-                <div className="alert alert-danger">
+                <div className="alert alert-danger animate-fade-up">
                   <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                   <div className="alert-body">
                     <p className="alert-message">{urlError}</p>
