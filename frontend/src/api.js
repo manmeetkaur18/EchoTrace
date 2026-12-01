@@ -171,11 +171,17 @@ export async function askRAGQuestion(query, recordingId = null, topK = 5) {
     payload.recording_id = recordingId;
   }
 
-  const res = await fetch(`${API_BASE_URL}/api/rag/ask`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}/api/rag/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (netErr) {
+    console.error('RAG query fetch failed:', netErr);
+    throw new Error('Connection failed while running the RAG query. Please ensure the backend server is running.');
+  }
 
   if (!res.ok) {
     let errDetail = 'Failed to generate answer';

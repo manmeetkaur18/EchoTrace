@@ -20,6 +20,12 @@ export default function AIChatPanel({ activeRecordingId, onSeek }) {
   const textareaRef = useRef(null);
   const historyEndRef = useRef(null);
 
+  // Reset chat history and error when switching between recordings
+  useEffect(() => {
+    setHistory([]);
+    setError('');
+  }, [activeRecordingId]);
+
   // Auto-scroll to latest answer
   useEffect(() => {
     historyEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -121,7 +127,7 @@ export default function AIChatPanel({ activeRecordingId, onSeek }) {
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--space-1)' }}>
                     <p className="chat-answer-label">Answer</p>
                     {!turn.hasEvidence && (
-                      <span className="badge badge-failed" style={{ fontSize: '10px' }}>
+                      <span className="badge badge-processing" style={{ fontSize: '10px' }}>
                         Unsupported by recording evidence
                       </span>
                     )}

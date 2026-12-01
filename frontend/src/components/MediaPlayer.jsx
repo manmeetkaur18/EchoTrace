@@ -57,6 +57,10 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
 
   const handleLoadedMetadata = () => {
     setDuration(mediaRef.current?.duration || 0);
+    if (targetSeekTime != null && mediaRef.current) {
+      mediaRef.current.currentTime = Math.max(0, targetSeekTime);
+      mediaRef.current.play().catch(() => {});
+    }
   };
 
   const togglePlay = () => {

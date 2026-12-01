@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import re
 from typing import Any, Dict, List, Optional
 
 from app.services.retrieval_service import search_transcript_chunks
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------
 RAG_MODEL = "openai/gpt-oss-20b"
 DEFAULT_TOP_K = 5
-MAX_COMPLETION_TOKENS = 1024
+MAX_COMPLETION_TOKENS = 2048
 
 FALLBACK_ANSWER = (
     "I could not find sufficient evidence in the recording transcripts "
@@ -282,15 +283,34 @@ def answer_query(
 
     try:
         client = get_groq_client()
-        completion = client.chat.completions.create(
-            model=RAG_MODEL,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format={"type": "json_object"},
-            max_completion_tokens=MAX_COMPLETION_TOKENS,
-        )
+        try:
+            completion = client.chat.completions.create(
+                model=RAG_MODEL,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+                max_completion_tokens=MAX_COMPLETION_TOKENS,
+            )
+        except Exception as json_fmt_exc:
+            # Groq can return json_validate_failed (HTTP 400) if a reasoning model emits
+            # non-JSON text or hits formatting constraints; retry once without strict mode.
+            if "json_validate_failed" in str(json_fmt_exc).lower():
+                logger.warning(
+                    "Groq json_object validation failed (%s); retrying without response_format.",
+                    type(json_fmt_exc).__name__,
+                )
+                completion = client.chat.completions.create(
+                    model=RAG_MODEL,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    max_completion_tokens=MAX_COMPLETION_TOKENS,
+                )
+            else:
+                raise
         raw_content = completion.choices[0].message.content
     except Exception as exc:
         logger.error(
@@ -304,8 +324,12 @@ def answer_query(
     # ---------------------------------------------------------
     # 5. Parse and Validate Model JSON Response
     # ---------------------------------------------------------
+    parsed_text = raw_content.strip() if isinstance(raw_content, str) else ""
+    if parsed_text.startswith("```"):
+        parsed_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", parsed_text, flags=re.IGNORECASE).strip()
+
     try:
-        response_data = json.loads(raw_content)
+        response_data = json.loads(parsed_text)
     except (json.JSONDecodeError, TypeError) as exc:
         logger.warning(
             "Groq model returned malformed JSON: %s. Returning fallback answer.",

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Search,
@@ -17,17 +17,33 @@ import EmptyState from '../components/EmptyState';
 
 export default function SearchPage({ recordings }) {
   const navigate = useNavigate();
-  const readyRecordings = recordings.filter(r => r.status === 'ready');
+  const readyRecordings = useMemo(
+    () => recordings.filter(r => r.status === 'ready'),
+    [recordings]
+  );
 
   const [selectedRecordingId, setSelectedRecordingId] = useState(() => {
     return readyRecordings.length > 0 ? readyRecordings[0].recording_id : '';
   });
 
+  // Sync selection once recordings finish loading or if the selected recording is deleted
+  useEffect(() => {
+    if (readyRecordings.length === 0) {
+      if (selectedRecordingId !== '') setSelectedRecordingId('');
+      return;
+    }
+    const stillExists = readyRecordings.some(r => r.recording_id === selectedRecordingId);
+    if (!selectedRecordingId || !stillExists) {
+      setSelectedRecordingId(readyRecordings[0].recording_id);
+    }
+  }, [readyRecordings, selectedRecordingId]);
+
   const selectedRecording = readyRecordings.find(r => r.recording_id === selectedRecordingId);
 
   const handleSeekFromSearch = (seconds) => {
     if (selectedRecordingId) {
-      navigate(`/recordings/${selectedRecordingId}`);
+      const ts = typeof seconds === 'number' && !isNaN(seconds) ? `?t=${Math.max(0, seconds)}` : '';
+      navigate(`/recordings/${selectedRecordingId}${ts}`);
     }
   };
 

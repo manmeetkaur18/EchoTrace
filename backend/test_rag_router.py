@@ -287,6 +287,76 @@ class TestRAGRouterErrorHandling(BaseRAGRouterTestCase):
 
 
 # =====================================================================
+# 4. RAG Service Resilience Regression Tests
+# =====================================================================
+class TestRAGServiceResilience(unittest.TestCase):
+    """Regression tests for RAG LLM formatting edge cases and ChromaDB client consistency."""
+
+    @patch("app.services.rag_service.get_groq_client")
+    @patch("app.services.rag_service.search_transcript_chunks")
+    def test_markdown_fenced_json_is_parsed_cleanly(self, mock_search, mock_groq):
+        """Markdown code fences around JSON output are stripped and parsed properly."""
+        from app.services.rag_service import answer_query
+
+        mock_search.return_value = [
+            {
+                "chunk_id": "rec1_000000",
+                "recording_id": "rec1",
+                "chunk_index": 0,
+                "start": 0.0,
+                "end": 10.0,
+                "text": "The launch is scheduled for Tuesday.",
+                "distance": 0.15,
+            }
+        ]
+        mock_choice = unittest.mock.MagicMock()
+        mock_choice.message.content = (
+            '```json\n{"answer": "The launch is on Tuesday.", '
+            '"used_source_indices": [1], "abstain": false}\n```'
+        )
+        mock_groq.return_value.chat.completions.create.return_value.choices = [mock_choice]
+
+        res = answer_query("When is the launch?", recording_id="rec1", top_k=5)
+        self.assertTrue(res["has_evidence"])
+        self.assertEqual(res["answer"], "The launch is on Tuesday.")
+        self.assertEqual(len(res["sources"]), 1)
+
+    @patch("app.services.rag_service.get_groq_client")
+    @patch("app.services.rag_service.search_transcript_chunks")
+    def test_json_validate_failed_retries_without_response_format(self, mock_search, mock_groq):
+        """Groq json_validate_failed error retries once without strict response_format."""
+        from app.services.rag_service import answer_query
+
+        mock_search.return_value = [
+            {
+                "chunk_id": "rec1_000000",
+                "recording_id": "rec1",
+                "chunk_index": 0,
+                "start": 0.0,
+                "end": 10.0,
+                "text": "The launch is scheduled for Tuesday.",
+                "distance": 0.15,
+            }
+        ]
+        mock_choice = unittest.mock.MagicMock()
+        mock_choice.message.content = (
+            '{"answer": "The launch is on Tuesday.", "used_source_indices": [1], "abstain": false}'
+        )
+        mock_resp = unittest.mock.MagicMock()
+        mock_resp.choices = [mock_choice]
+
+        mock_groq.return_value.chat.completions.create.side_effect = [
+            Exception("Error code: 400 - {'error': {'code': 'json_validate_failed'}}"),
+            mock_resp,
+        ]
+
+        res = answer_query("When is the launch?", recording_id="rec1", top_k=5)
+        self.assertTrue(res["has_evidence"])
+        self.assertEqual(res["answer"], "The launch is on Tuesday.")
+        self.assertEqual(mock_groq.return_value.chat.completions.create.call_count, 2)
+
+
+# =====================================================================
 # Main Test Runner
 # =====================================================================
 if __name__ == "__main__":

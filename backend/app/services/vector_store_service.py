@@ -1,9 +1,11 @@
 import logging
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
 import chromadb
 from chromadb.api.models.Collection import Collection
+from dotenv import load_dotenv
 
 from app.schemas.vector_store import TranscriptChunkRecord
 from app.services.registry_service import (
@@ -28,6 +30,11 @@ logger = logging.getLogger(__name__)
 # Storage Path & Collection Configuration
 # ---------------------------------------------------------
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
+ENV_PATH = BACKEND_DIR / ".env"
+
+# Load .env before initializing ChromaDB so Settings remain consistent across imports
+if ENV_PATH.is_file():
+    load_dotenv(dotenv_path=ENV_PATH)
 
 # Persistent database directory: backend/data/chroma/
 # Excluded by .gitignore to keep vector index binaries out of version control
@@ -36,10 +43,16 @@ CHROMA_DATA_DIR = BACKEND_DIR / "data" / "chroma"
 # Name of the collection dedicated to storing timestamp-aligned transcript chunks
 COLLECTION_NAME = "echotrace_transcript_chunks"
 
+_CLIENT_CACHE: Dict[str, chromadb.PersistentClient] = {}
+_CLIENT_LOCK = threading.Lock()
+
 
 def get_chroma_client() -> chromadb.PersistentClient:
     """
     Initializes and returns a persistent ChromaDB client anchored to backend/data/chroma/.
+
+    Caches client instances by resolved storage path so concurrent requests reuse the
+    same PersistentClient without triggering ChromaDB SharedSystemClient settings conflicts.
 
     Returns:
         chromadb.PersistentClient: Connected persistent client instance.
@@ -49,7 +62,13 @@ def get_chroma_client() -> chromadb.PersistentClient:
     """
     try:
         CHROMA_DATA_DIR.mkdir(parents=True, exist_ok=True)
-        return chromadb.PersistentClient(path=str(CHROMA_DATA_DIR))
+        resolved_key = str(CHROMA_DATA_DIR.resolve())
+        with _CLIENT_LOCK:
+            cached = _CLIENT_CACHE.get(resolved_key)
+            if cached is None:
+                cached = chromadb.PersistentClient(path=resolved_key)
+                _CLIENT_CACHE[resolved_key] = cached
+            return cached
     except Exception as exc:
         logger.exception(
             "Failed to initialize ChromaDB PersistentClient at '%s': %s",

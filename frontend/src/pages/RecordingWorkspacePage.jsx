@@ -1,5 +1,5 @@
 import React, { useRef, useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Clock,
@@ -41,6 +41,7 @@ export default function RecordingWorkspacePage({
 }) {
   const { id } = useParams();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const playerRef = useRef(null);
 
   const [currentRecording, setCurrentRecording] = useState(() => {
@@ -49,7 +50,10 @@ export default function RecordingWorkspacePage({
   const [transcriptChunks, setTranscriptChunks] = useState([]);
   const [isLoadingTranscript, setIsLoadingTranscript] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [targetSeekTime, setTargetSeekTime] = useState(null);
+  const [targetSeekTime, setTargetSeekTime] = useState(() => {
+    const t = parseFloat(searchParams.get('t'));
+    return !isNaN(t) && t >= 0 ? t : null;
+  });
   const [loadError, setLoadError] = useState(null);
 
   // Sync state if id or recordings prop changes
