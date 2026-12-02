@@ -1,11 +1,12 @@
 """Authentication endpoints for signup, login, logout, and current session inspection."""
 
 import logging
+import os
 import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.dependencies.auth import (
@@ -206,6 +207,23 @@ def me_endpoint(
     return UserProfileResponse(**current_user)
 
 
+def _safe_deliver_reset_email(
+    to_email: str,
+    recipient_name: str,
+    raw_token: str,
+    expires_minutes: int,
+) -> None:
+    try:
+        send_password_reset_email(
+            to_email=to_email,
+            recipient_name=recipient_name,
+            raw_token=raw_token,
+            expires_minutes=expires_minutes,
+        )
+    except Exception as exc:
+        logger.error("Password reset email delivery error: %s", type(exc).__name__)
+
+
 @router.post(
     "/forgot-password",
     response_model=ForgotPasswordResponse,
@@ -215,6 +233,7 @@ def me_endpoint(
 def forgot_password_endpoint(
     payload: ForgotPasswordRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
 ) -> ForgotPasswordResponse:
     try:
         clean_email = normalize_email(payload.email)
@@ -226,21 +245,37 @@ def forgot_password_endpoint(
 
     client_ip = _get_client_ip(request)
     _enforce_rate_limit(f"forgot_ip:{client_ip}", max_requests=10, window_seconds=900)
-    _enforce_rate_limit(f"forgot_email:{client_ip}:{clean_email}", max_requests=5, window_seconds=900)
+    _enforce_rate_limit(f"forgot_email:{clean_email}", max_requests=5, window_seconds=900)
 
     dev_reset_url: Optional[str] = None
     token_info = create_password_reset_token(clean_email)
     if token_info is not None:
-        try:
-            delivery = send_password_reset_email(
-                to_email=token_info["email"],
-                recipient_name=token_info["name"],
-                raw_token=token_info["raw_token"],
-                expires_minutes=max(1, RESET_TOKEN_TTL_SECONDS // 60),
+        expires_minutes = max(1, RESET_TOKEN_TTL_SECONDS // 60)
+        has_provider = bool(os.getenv("RESEND_API_KEY", "").strip() or os.getenv("SMTP_HOST", "").strip())
+        is_dev_preview = (
+            os.getenv("ECHOTRACE_ENV", "development").strip().lower() != "production"
+            and os.getenv("ALLOW_DEV_RESET_PREVIEW", "false").strip().lower() in ("1", "true", "yes")
+            and not has_provider
+        )
+        if is_dev_preview:
+            try:
+                delivery = send_password_reset_email(
+                    to_email=token_info["email"],
+                    recipient_name=token_info["name"],
+                    raw_token=token_info["raw_token"],
+                    expires_minutes=expires_minutes,
+                )
+                dev_reset_url = delivery.get("dev_reset_url")
+            except Exception as exc:
+                logger.error("Password reset email delivery error: %s", type(exc).__name__)
+        else:
+            background_tasks.add_task(
+                _safe_deliver_reset_email,
+                token_info["email"],
+                token_info["name"],
+                token_info["raw_token"],
+                expires_minutes,
             )
-            dev_reset_url = delivery.get("dev_reset_url")
-        except Exception as exc:
-            logger.error("Password reset email delivery error: %s", type(exc).__name__)
 
     return ForgotPasswordResponse(
         success=True,
@@ -260,7 +295,7 @@ def verify_reset_token_endpoint(
     token: str = Query(..., min_length=1, max_length=256),
 ) -> VerifyResetTokenResponse:
     client_ip = _get_client_ip(request)
-    _enforce_rate_limit(f"reset_ip:{client_ip}", max_requests=25, window_seconds=900)
+    _enforce_rate_limit(f"verify_reset_ip:{client_ip}", max_requests=25, window_seconds=900)
 
     try:
         result = verify_password_reset_token(token)
@@ -284,7 +319,7 @@ def reset_password_endpoint(
     response: Response,
 ) -> ResetPasswordResponse:
     client_ip = _get_client_ip(request)
-    _enforce_rate_limit(f"reset_ip:{client_ip}", max_requests=15, window_seconds=900)
+    _enforce_rate_limit(f"reset_submit_ip:{client_ip}", max_requests=15, window_seconds=900)
 
     try:
         result = reset_password_with_token(

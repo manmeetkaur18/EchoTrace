@@ -5,6 +5,8 @@ import AppHeader from './components/AppHeader';
 import DashboardPage from './pages/DashboardPage';
 import FeaturesPage from './pages/FeaturesPage';
 import AuthPage from './pages/AuthPage';
+import ForgotPasswordPage from './pages/ForgotPasswordPage';
+import ResetPasswordPage from './pages/ResetPasswordPage';
 import RecordingsPage from './pages/RecordingsPage';
 import RecordingWorkspacePage from './pages/RecordingWorkspacePage';
 import SearchPage from './pages/SearchPage';
@@ -210,6 +212,8 @@ function AppContent() {
     if (path === '/features') return 'Features';
     if (path === '/login') return 'Login';
     if (path === '/signup') return 'Sign Up';
+    if (path === '/forgot-password') return 'Forgot Password';
+    if (path === '/reset-password') return 'Reset Password';
     if (path === '/recordings') return 'My Recordings';
     if (path.startsWith('/recordings/')) return 'Recording Workspace';
     if (path === '/search') return 'AI Search & Retrieval';
@@ -351,6 +355,19 @@ function AppContent() {
                 mode="signup"
                 user={user}
                 onAuthSuccess={(authedUser, pendingUpload) => handleAuthSuccess(authedUser, pendingUpload)}
+              />
+            }
+          />
+          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route
+            path="/reset-password"
+            element={
+              <ResetPasswordPage
+                onPasswordReset={() => {
+                  setUser(null);
+                  setRecordings([]);
+                  setActiveRecordingId(null);
+                }}
               />
             }
           />
