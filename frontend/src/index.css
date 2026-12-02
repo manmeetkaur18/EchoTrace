@@ -928,6 +928,38 @@ textarea.input { resize: vertical; min-height: 80px; }
   min-width: 0;
 }
 
+.player-transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.player-skip-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+  touch-action: manipulation;
+}
+
+.player-skip-btn:hover {
+  color: var(--color-text-primary);
+}
+
+.player-skip-num {
+  position: absolute;
+  font-size: 8px;
+  font-weight: var(--weight-bold);
+  line-height: 1;
+  letter-spacing: -0.04em;
+  top: 52%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
 .progress-bar {
   flex: 1;
   height: 4px;
