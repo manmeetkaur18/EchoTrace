@@ -208,7 +208,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
             step="0.05"
             value={isMuted ? 0 : volume}
             onChange={handleVolumeChange}
-            style={{ width: 72, accentColor: 'var(--color-accent)', cursor: 'pointer' }}
+            style={{ width: 'clamp(44px, 18%, 72px)', minWidth: 44, accentColor: 'var(--color-accent)', cursor: 'pointer' }}
             aria-label="Volume"
           />
 
