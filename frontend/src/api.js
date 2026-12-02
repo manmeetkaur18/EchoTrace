@@ -168,6 +168,49 @@ export async function fetchCurrentUser() {
 }
 
 /**
+ * Auth: Request password reset instructions for an email address.
+ */
+export async function requestPasswordReset(email) {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/forgot-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Could not process password reset request.');
+  }
+  return await res.json();
+}
+
+/**
+ * Auth: Verify whether a password reset token is valid and active.
+ */
+export async function verifyResetToken(token) {
+  const params = new URLSearchParams({ token: token || '' });
+  const res = await authFetch(`${API_BASE_URL}/api/auth/verify-reset-token?${params.toString()}`);
+  if (!res.ok) {
+    throw await parseApiError(res, 'This password reset link is invalid or has expired.');
+  }
+  return await res.json();
+}
+
+/**
+ * Auth: Complete password reset with token and new password.
+ */
+export async function resetPasswordWithToken(token, newPassword) {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, new_password: newPassword }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Could not reset password.');
+  }
+  setStoredAuthToken('');
+  return await res.json();
+}
+
+/**
  * Uploads an audio or video file to trigger the ingestion pipeline.
  */
 export async function uploadMediaFile(file) {

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import { X, Lock, Mail, User, Loader2, AlertCircle } from 'lucide-react';
 import { loginAccount, signupAccount } from '../api';
 
@@ -7,7 +8,9 @@ export function AuthForm({
   promptMessage = '',
   onSuccess,
   onSwitchMode,
+  onForgotPassword,
 }) {
+  const navigate = useNavigate();
   const [mode, setMode] = useState(initialMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -155,9 +158,31 @@ export function AuthForm({
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <label htmlFor="auth-password" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', fontWeight: 'var(--weight-medium)' }}>
-            Password {mode === 'signup' && <span style={{ color: 'var(--color-text-muted)' }}>(min 8 chars)</span>}
-          </label>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
+            <label htmlFor="auth-password" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', fontWeight: 'var(--weight-medium)' }}>
+              Password {mode === 'signup' && <span style={{ color: 'var(--color-text-muted)' }}>(min 8 chars)</span>}
+            </label>
+            {mode === 'login' && (
+              <Link
+                to="/forgot-password"
+                onClick={(e) => {
+                  if (onForgotPassword) {
+                    e.preventDefault();
+                    onForgotPassword();
+                    navigate('/forgot-password');
+                  }
+                }}
+                style={{
+                  fontSize: 'var(--text-xs)',
+                  color: 'var(--color-accent-fg)',
+                  textDecoration: 'none',
+                  fontWeight: 'var(--weight-medium)',
+                }}
+              >
+                Forgot Password?
+              </Link>
+            )}
+          </div>
           <div style={{ position: 'relative' }}>
             <Lock size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)' }} />
             <input
@@ -280,6 +305,7 @@ export default function AuthDialog({
           initialMode={initialMode}
           promptMessage={promptMessage}
           onSuccess={(user) => onSuccess?.(user)}
+          onForgotPassword={() => onClose?.()}
         />
       </div>
     </div>

@@ -1,9 +1,11 @@
 """Authentication endpoints for signup, login, logout, and current session inspection."""
 
 import logging
-from typing import Any, Dict
+import threading
+import time
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.dependencies.auth import (
@@ -12,13 +14,20 @@ from app.dependencies.auth import (
     get_current_user,
 )
 from app.services.auth_service import (
+    RESET_TOKEN_TTL_SECONDS,
     SESSION_TTL_SECONDS,
     EmailAlreadyExistsError,
     InvalidCredentialsError,
+    InvalidResetTokenError,
+    create_password_reset_token,
     login_user,
+    normalize_email,
+    reset_password_with_token,
     revoke_session_token,
     signup_user,
+    verify_password_reset_token,
 )
+from app.services.email_service import send_password_reset_email
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +57,66 @@ class AuthSessionResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_at: float
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., max_length=254)
+
+
+class ForgotPasswordResponse(BaseModel):
+    success: bool = True
+    message: str
+    dev_reset_url: Optional[str] = None
+
+
+class VerifyResetTokenResponse(BaseModel):
+    valid: bool
+    expires_at: float
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=256)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class ResetPasswordResponse(BaseModel):
+    success: bool
+    message: str
+
+
+_GENERIC_FORGOT_PASSWORD_MSG = (
+    "If an account exists with this email, you will receive password reset instructions."
+)
+
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets: Dict[str, List[float]] = {}
+
+
+def reset_auth_rate_limiters() -> None:
+    """Clear in-memory rate-limit buckets (used by isolated unit tests)."""
+    with _rate_limit_lock:
+        _rate_limit_buckets.clear()
+
+
+def _enforce_rate_limit(key: str, max_requests: int, window_seconds: int) -> None:
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _rate_limit_lock:
+        timestamps = [ts for ts in _rate_limit_buckets.get(key, []) if ts > cutoff]
+        if len(timestamps) >= max_requests:
+            _rate_limit_buckets[key] = timestamps
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many password reset requests. Please try again later.",
+            )
+        timestamps.append(now)
+        _rate_limit_buckets[key] = timestamps
+
+
+def _get_client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
 
 
 def _set_session_cookie(response: Response, token: str) -> None:
@@ -135,3 +204,103 @@ def me_endpoint(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> UserProfileResponse:
     return UserProfileResponse(**current_user)
+
+
+@router.post(
+    "/forgot-password",
+    response_model=ForgotPasswordResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Request password reset instructions",
+)
+def forgot_password_endpoint(
+    payload: ForgotPasswordRequest,
+    request: Request,
+) -> ForgotPasswordResponse:
+    try:
+        clean_email = normalize_email(payload.email)
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+
+    client_ip = _get_client_ip(request)
+    _enforce_rate_limit(f"forgot_ip:{client_ip}", max_requests=10, window_seconds=900)
+    _enforce_rate_limit(f"forgot_email:{client_ip}:{clean_email}", max_requests=5, window_seconds=900)
+
+    dev_reset_url: Optional[str] = None
+    token_info = create_password_reset_token(clean_email)
+    if token_info is not None:
+        try:
+            delivery = send_password_reset_email(
+                to_email=token_info["email"],
+                recipient_name=token_info["name"],
+                raw_token=token_info["raw_token"],
+                expires_minutes=max(1, RESET_TOKEN_TTL_SECONDS // 60),
+            )
+            dev_reset_url = delivery.get("dev_reset_url")
+        except Exception as exc:
+            logger.error("Password reset email delivery error: %s", type(exc).__name__)
+
+    return ForgotPasswordResponse(
+        success=True,
+        message=_GENERIC_FORGOT_PASSWORD_MSG,
+        dev_reset_url=dev_reset_url,
+    )
+
+
+@router.get(
+    "/verify-reset-token",
+    response_model=VerifyResetTokenResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Validate a password reset token before showing the reset form",
+)
+def verify_reset_token_endpoint(
+    request: Request,
+    token: str = Query(..., min_length=1, max_length=256),
+) -> VerifyResetTokenResponse:
+    client_ip = _get_client_ip(request)
+    _enforce_rate_limit(f"reset_ip:{client_ip}", max_requests=25, window_seconds=900)
+
+    try:
+        result = verify_password_reset_token(token)
+        return VerifyResetTokenResponse(**result)
+    except InvalidResetTokenError as err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(err),
+        )
+
+
+@router.post(
+    "/reset-password",
+    response_model=ResetPasswordResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Reset password using a single-use reset token",
+)
+def reset_password_endpoint(
+    payload: ResetPasswordRequest,
+    request: Request,
+    response: Response,
+) -> ResetPasswordResponse:
+    client_ip = _get_client_ip(request)
+    _enforce_rate_limit(f"reset_ip:{client_ip}", max_requests=15, window_seconds=900)
+
+    try:
+        result = reset_password_with_token(
+            raw_token=payload.token,
+            new_password=payload.new_password,
+        )
+    except InvalidResetTokenError as tok_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(tok_err),
+        )
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return ResetPasswordResponse(**result)
