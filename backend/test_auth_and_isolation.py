@@ -276,6 +276,74 @@ class TestAuthAndUserIsolation(unittest.TestCase):
         self.assertEqual(good_login.status_code, status.HTTP_200_OK)
         self.assertEqual(client.get("/api/auth/me").status_code, status.HTTP_200_OK)
 
+    def test_argon2id_password_hashing_verification_and_storage(self):
+        raw_pw = "CorrectHorseBattery9!"
+        client, signup_res = self._signup("Argon User", "argon@example.com", raw_pw)
+        self.assertEqual(signup_res.status_code, status.HTTP_201_CREATED)
+
+        # Ensure API responses never include password or password_hash
+        self.assertNotIn("password_hash", signup_res.text)
+        self.assertNotIn(raw_pw, signup_res.text)
+        self.assertNotIn("$argon2id$", signup_res.text)
+        me_res = client.get("/api/auth/me")
+        self.assertNotIn("password_hash", me_res.text)
+
+        # Inspect SQLite column directly to verify Argon2id storage & unique salt
+        with registry_service.get_db_connection(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT password_hash FROM users WHERE email = ?;",
+                ("argon@example.com",),
+            ).fetchone()
+        stored_hash = row["password_hash"]
+        self.assertTrue(stored_hash.startswith("$argon2id$"))
+        self.assertNotEqual(stored_hash, raw_pw)
+        self.assertNotIn(raw_pw, stored_hash)
+
+        # Unique random salt per hash invocation
+        second_hash = auth_service.hash_password(raw_pw)
+        self.assertTrue(second_hash.startswith("$argon2id$"))
+        self.assertNotEqual(stored_hash, second_hash)
+
+        # Successful & failed verifications
+        self.assertTrue(auth_service.verify_password(raw_pw, stored_hash))
+        self.assertFalse(auth_service.verify_password("WrongPassword9!", stored_hash))
+
+        # Invalid/corrupted/non-Argon2id hashes fail safely without exceptions
+        for bad_hash in (
+            "",
+            None,
+            "not-a-hash",
+            raw_pw,
+            "$argon2i$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA",
+            "$argon2id$corrupted-payload",
+            "5e884898da28047151d0e56f8dc6292773603d0d6aabbdd62a11ef721d1542d8",
+        ):
+            self.assertFalse(auth_service.verify_password(raw_pw, bad_hash))
+
+        # Corrupted DB hash fails login cleanly with 401
+        with registry_service.get_db_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE email = ?;",
+                ("$argon2id$malformed", "argon@example.com"),
+            )
+            conn.execute("COMMIT;")
+
+        corrupt_login = client.post(
+            "/api/auth/login",
+            json={"email": "argon@example.com", "password": raw_pw},
+        )
+        self.assertEqual(corrupt_login.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Weak/invalid passwords rejected on signup
+        for bad_pw in ("short", "        ", "pass\x00word123"):
+            with self.subTest(bad_pw=repr(bad_pw)):
+                bad_res = client.post(
+                    "/api/auth/signup",
+                    json={"name": "Weak", "email": "weak@example.com", "password": bad_pw},
+                )
+                self.assertIn(bad_res.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_ENTITY))
+
 
 if __name__ == "__main__":
     unittest.main()

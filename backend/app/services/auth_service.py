@@ -1,12 +1,11 @@
 """
 Authentication and session management backed by EchoTrace's SQLite database.
 
-Uses Python stdlib `hashlib.scrypt` with per-user random salts for password hashing
-and SHA-256 hashed opaque session tokens stored in SQLite for revocable sessions.
+Uses Argon2id (`argon2-cffi`) for salted password hashing and SHA-256 hashed
+opaque session tokens stored in SQLite for revocable server-side sessions.
 """
 
 import hashlib
-import hmac
 import logging
 import re
 import secrets
@@ -15,16 +14,24 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+
 from app.services.registry_service import get_db_connection
 
 logger = logging.getLogger(__name__)
 
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60  # 7 days
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_SCRYPT_N = 16384
-_SCRYPT_R = 8
-_SCRYPT_P = 1
-_SCRYPT_DKLEN = 32
+
+_PASSWORD_HASHER = PasswordHasher(
+    time_cost=3,
+    memory_cost=65536,
+    parallelism=2,
+    hash_len=32,
+    salt_len=16,
+    type=Type.ID,
+)
 
 
 class EmailAlreadyExistsError(ValueError):
@@ -56,6 +63,10 @@ def normalize_name(name: Any) -> str:
 def validate_password(password: Any) -> str:
     if not isinstance(password, str):
         raise ValueError("Password must be a string.")
+    if "\x00" in password:
+        raise ValueError("Password contains invalid characters.")
+    if not password.strip():
+        raise ValueError("Password cannot be empty or whitespace-only.")
     if len(password) < 8:
         raise ValueError("Password must be at least 8 characters long.")
     if len(password) > 128:
@@ -64,38 +75,27 @@ def validate_password(password: Any) -> str:
 
 
 def hash_password(password: str) -> str:
+    """Hash a password using Argon2id (`$argon2id$...`) via argon2-cffi."""
     clean_pw = validate_password(password)
-    salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(
-        clean_pw.encode("utf-8"),
-        salt=salt,
-        n=_SCRYPT_N,
-        r=_SCRYPT_R,
-        p=_SCRYPT_P,
-        dklen=_SCRYPT_DKLEN,
-    )
-    return f"scrypt${salt.hex()}${dk.hex()}"
+    return _PASSWORD_HASHER.hash(clean_pw)
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    if not isinstance(password, str) or not isinstance(stored_hash, str):
-        return False
-    parts = stored_hash.split("$")
-    if len(parts) != 3 or parts[0] != "scrypt":
+    """
+    Verify a plaintext password against a stored Argon2id hash using argon2-cffi.
+    Safely rejects malformed, invalid, or non-Argon2id hashes without raising.
+    """
+    if (
+        not isinstance(password, str)
+        or not password
+        or "\x00" in password
+        or not isinstance(stored_hash, str)
+        or not stored_hash.startswith("$argon2id$")
+    ):
         return False
     try:
-        salt = bytes.fromhex(parts[1])
-        expected_dk = bytes.fromhex(parts[2])
-        candidate_dk = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=salt,
-            n=_SCRYPT_N,
-            r=_SCRYPT_R,
-            p=_SCRYPT_P,
-            dklen=len(expected_dk),
-        )
-        return hmac.compare_digest(candidate_dk, expected_dk)
-    except Exception:
+        return bool(_PASSWORD_HASHER.verify(stored_hash, password))
+    except (VerifyMismatchError, VerificationError, InvalidHashError, ValueError, TypeError):
         return False
 
 
@@ -269,6 +269,25 @@ def login_user(
 
     if row is None or not verify_password(password, row["password_hash"]):
         raise InvalidCredentialsError("Invalid email or password.")
+
+    # Upgrade stored hash in place if Argon2id parameters were tightened
+    try:
+        if _PASSWORD_HASHER.check_needs_rehash(row["password_hash"]):
+            new_hash = hash_password(password)
+            with get_db_connection(db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    conn.execute(
+                        "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?;",
+                        (new_hash, time.time(), row["id"]),
+                    )
+                    conn.execute("COMMIT;")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
+    except Exception:
+        logger.debug("Skipping Argon2id parameter rehash check cleanly.")
 
     user_dict = _public_user_dict(row)
     session_info = _create_session_for_user(user_dict["id"], db_path=db_path)
