@@ -12,6 +12,7 @@ if str(BACKEND_DIR) not in sys.path:
 from fastapi import status
 from fastapi.testclient import TestClient
 
+from app.dependencies.auth import get_current_user
 from app.main import app
 from app.services import media_service, qa_history_service
 
@@ -176,16 +177,24 @@ class TestQAHistoryRouter(unittest.TestCase):
         media_service.init_recordings_table(self.db_path)
         qa_history_service.init_qa_history_table(self.db_path)
 
-        # Seed a real recording row in temp DB
+        # Seed a real recording row in temp DB owned by test user
+        self.test_user = {
+            "id": "usr-qa-test",
+            "name": "QA Tester",
+            "email": "qa@example.com",
+            "created_at": 100.0,
+        }
         media_service.upsert_recording_meta(
             recording_id="rec-router-1",
             original_filename="demo.mp4",
             media_type="video",
             status="ready",
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
 
-        # Redirect SQLite calls to temp DB
+        # Redirect SQLite calls to temp DB and override current user
+        app.dependency_overrides[get_current_user] = lambda: self.test_user
         self.patchers = [
             patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
             patch("app.services.media_service.get_media_file_path", return_value=None),
@@ -195,6 +204,7 @@ class TestQAHistoryRouter(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self):
+        app.dependency_overrides.clear()
         for p in reversed(self.patchers):
             p.stop()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)

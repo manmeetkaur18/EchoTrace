@@ -3,20 +3,27 @@ import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-
 import AppSidebar from './components/AppSidebar';
 import AppHeader from './components/AppHeader';
 import DashboardPage from './pages/DashboardPage';
+import FeaturesPage from './pages/FeaturesPage';
+import AuthPage from './pages/AuthPage';
 import RecordingsPage from './pages/RecordingsPage';
 import RecordingWorkspacePage from './pages/RecordingWorkspacePage';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
 import UploadDialog from './components/UploadDialog';
+import AuthDialog from './components/AuthDialog';
 import ConfirmDialog from './components/ConfirmDialog';
+import PrivateRouteGate from './components/PrivateRouteGate';
 import { ToastProvider, useToast } from './contexts/ToastContext';
 import {
   checkBackendHealth,
+  fetchPublicOverview,
+  fetchCurrentUser,
+  logoutAccount,
   listRecordings,
   deleteRecording,
-  retryRecording
+  retryRecording,
 } from './api';
-import { Upload } from 'lucide-react';
+import { Upload, LogIn, UserPlus, LogOut, User, Loader2 } from 'lucide-react';
 
 function AppContent() {
   const navigate = useNavigate();
@@ -24,45 +31,137 @@ function AppContent() {
   const { addToast } = useToast();
 
   const [isBackendOnline, setIsBackendOnline] = useState(false);
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [publicOverview, setPublicOverview] = useState(null);
+
   const [recordings, setRecordings] = useState([]);
   const [activeRecordingId, setActiveRecordingId] = useState(null);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  // Auth modal state (triggered when unauthenticated visitors click Upload / private actions)
+  const [authDialog, setAuthDialog] = useState({
+    open: false,
+    mode: 'login',
+    promptMessage: 'Sign in to upload and analyze your videos.',
+    pendingUpload: false,
+  });
+
   // Deletion modal state
   const [deleteTargetId, setDeleteTargetId] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
-  // Fetch recordings & health
-  const refreshRecordings = useCallback(async () => {
+  const refreshRecordings = useCallback(async (authedUser) => {
+    const activeUser = authedUser !== undefined ? authedUser : user;
     try {
       const isOnline = await checkBackendHealth();
       setIsBackendOnline(isOnline);
-      if (isOnline) {
+      if (isOnline && activeUser) {
         const recList = await listRecordings();
         setRecordings(recList);
+      } else {
+        setRecordings([]);
       }
     } catch (err) {
-      console.error('Failed to refresh recordings:', err);
+      if (err?.status === 401) {
+        setUser(null);
+        setRecordings([]);
+      } else {
+        console.error('Failed to refresh recordings:', err);
+      }
     }
+  }, [user]);
+
+  // Initial boot: load public overview + check session (without redirecting public visitors!)
+  useEffect(() => {
+    let mounted = true;
+    const init = async () => {
+      try {
+        const [online, overview, currentUser] = await Promise.all([
+          checkBackendHealth(),
+          fetchPublicOverview().catch(() => null),
+          fetchCurrentUser().catch(() => null),
+        ]);
+        if (!mounted) return;
+        setIsBackendOnline(online);
+        if (overview) setPublicOverview(overview);
+        setUser(currentUser);
+        if (online && currentUser) {
+          const recList = await listRecordings().catch(() => []);
+          if (mounted) setRecordings(recList);
+        }
+      } finally {
+        if (mounted) setAuthLoading(false);
+      }
+    };
+    init();
+    return () => {
+      mounted = false;
+    };
   }, []);
 
+  // Periodic background refresh when logged in
   useEffect(() => {
-    refreshRecordings();
-    const interval = setInterval(refreshRecordings, 15000);
+    if (!user) return;
+    const interval = setInterval(() => refreshRecordings(user), 15000);
     return () => clearInterval(interval);
-  }, [refreshRecordings]);
+  }, [user, refreshRecordings]);
 
-  // Handle successful upload
+  // Gate upload actions behind auth
+  const handleRequestUpload = useCallback(() => {
+    if (!user) {
+      setAuthDialog({
+        open: true,
+        mode: 'login',
+        promptMessage: 'Sign in to upload and analyze your videos.',
+        pendingUpload: true,
+      });
+      return;
+    }
+    setIsUploadOpen(true);
+  }, [user]);
+
+  const handleAuthSuccess = useCallback(
+    async (authedUser, shouldOpenUpload = false) => {
+      setUser(authedUser);
+      setAuthDialog((prev) => ({ ...prev, open: false, pendingUpload: false }));
+      await refreshRecordings(authedUser);
+      addToast(`Signed in as ${authedUser.name}`, 'success');
+      if (shouldOpenUpload) {
+        setIsUploadOpen(true);
+      }
+    },
+    [refreshRecordings, addToast]
+  );
+
+  const handleLogout = useCallback(async () => {
+    await logoutAccount();
+    setUser(null);
+    setRecordings([]);
+    setActiveRecordingId(null);
+    setIsUploadOpen(false);
+    addToast('Logged out successfully.', 'info');
+    navigate('/');
+  }, [addToast, navigate]);
+
   const handleUploadSuccess = async (newRecordingId) => {
-    await refreshRecordings();
+    await refreshRecordings(user);
     setActiveRecordingId(newRecordingId);
     navigate(`/recordings/${newRecordingId}`);
   };
 
-  // Open confirmation modal for deletion
   const requestDeleteRecording = (recordingId) => {
-    const target = recordings.find(r => r.recording_id === recordingId);
+    if (!user) {
+      setAuthDialog({
+        open: true,
+        mode: 'login',
+        promptMessage: 'Sign in to manage your recordings.',
+        pendingUpload: false,
+      });
+      return;
+    }
+    const target = recordings.find((r) => r.recording_id === recordingId);
     if (target?.status === 'processing') {
       addToast('Cannot delete a recording while it is actively processing.', 'warning');
       return;
@@ -70,14 +169,13 @@ function AppContent() {
     setDeleteTargetId(recordingId);
   };
 
-  // Confirm and execute deletion
   const handleConfirmDelete = async () => {
     if (!deleteTargetId) return;
     setIsDeleting(true);
     try {
       await deleteRecording(deleteTargetId);
       addToast('Recording successfully deleted.', 'success');
-      setRecordings(prev => prev.filter(r => r.recording_id !== deleteTargetId));
+      setRecordings((prev) => prev.filter((r) => r.recording_id !== deleteTargetId));
       if (activeRecordingId === deleteTargetId) {
         setActiveRecordingId(null);
         navigate('/recordings');
@@ -91,51 +189,121 @@ function AppContent() {
   };
 
   const handleUpdateRecording = (updated) => {
-    setRecordings(prev => prev.map(r => r.recording_id === updated.recording_id ? updated : r));
+    setRecordings((prev) =>
+      prev.map((r) => (r.recording_id === updated.recording_id ? updated : r))
+    );
   };
 
   const handleRetryRecording = async (recordingId) => {
     try {
       await retryRecording(recordingId);
       addToast('Retrying URL ingestion…', 'info');
-      await refreshRecordings();
+      await refreshRecordings(user);
     } catch (err) {
       addToast(err.message || 'Failed to retry recording', 'error');
     }
   };
 
-  // Compute header title based on location
   const getHeaderTitle = () => {
     const path = location.pathname;
-    if (path === '/') return 'Overview';
+    if (path === '/') return 'Dashboard';
+    if (path === '/features') return 'Features';
+    if (path === '/login') return 'Login';
+    if (path === '/signup') return 'Sign Up';
     if (path === '/recordings') return 'My Recordings';
     if (path.startsWith('/recordings/')) return 'Recording Workspace';
-    if (path === '/search') return 'Search & Evidence Retrieval';
+    if (path === '/search') return 'AI Search & Retrieval';
     if (path === '/settings') return 'Settings & Architecture';
     return 'EchoTrace';
   };
 
-  const targetRecordingForDelete = recordings.find(r => r.recording_id === deleteTargetId);
+  const renderPrivateElement = (element) => {
+    if (authLoading) {
+      return (
+        <div className="page-content" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 280 }}>
+          <Loader2 size={24} style={{ animation: 'spin 1s linear infinite', color: 'var(--color-accent)' }} />
+        </div>
+      );
+    }
+    if (!user) {
+      return (
+        <PrivateRouteGate
+          onOpenLogin={() =>
+            setAuthDialog({
+              open: true,
+              mode: 'login',
+              promptMessage: 'Sign in to access your personal recordings, transcripts, and Q&A history.',
+              pendingUpload: false,
+            })
+          }
+          onOpenSignup={() =>
+            setAuthDialog({
+              open: true,
+              mode: 'signup',
+              promptMessage: 'Create an account to upload and analyze your videos.',
+              pendingUpload: false,
+            })
+          }
+        />
+      );
+    }
+    return element;
+  };
+
+  const targetRecordingForDelete = recordings.find((r) => r.recording_id === deleteTargetId);
 
   return (
     <div className="app-shell">
-      {/* Sidebar Navigation */}
       <AppSidebar
+        user={user}
         isBackendOnline={isBackendOnline}
         recordingsCount={recordings.length}
         sidebarOpen={sidebarOpen}
         setSidebarOpen={setSidebarOpen}
+        onRequestUpload={handleRequestUpload}
+        onLogout={handleLogout}
       />
 
-      {/* Main Content Area */}
       <div className="app-main">
         <AppHeader
           title={getHeaderTitle()}
           onMenuClick={() => setSidebarOpen(true)}
           actions={
-            <button className="btn btn-primary btn-sm" onClick={() => setIsUploadOpen(true)}>
-              <Upload size={14} /> Upload Media
-            </button>
+            user ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                <span
+                  className="badge"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    fontSize: 'var(--text-xs)',
+                    padding: '4px 10px',
+                  }}
+                  title={user.email}
+                >
+                  <User size={12} /> {user.name}
+                </span>
+                <button className="btn btn-primary btn-sm" onClick={handleRequestUpload}>
+                  <Upload size={14} /> Upload Media
+                </button>
+                <button className="btn btn-ghost btn-sm" onClick={handleLogout} aria-label="Log out">
+                  <LogOut size={14} /> Logout
+                </button>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                <button className="btn btn-ghost btn-sm" onClick={() => navigate('/login')}>
+                  <LogIn size={14} /> Login
+                </button>
+                <button className="btn btn-secondary btn-sm" onClick={() => navigate('/signup')}>
+                  <UserPlus size={14} /> Sign Up
+                </button>
+                <button className="btn btn-primary btn-sm" onClick={handleRequestUpload}>
+                  <Upload size={14} /> Upload Media
+                </button>
+              </div>
+            )
           }
         />
 
@@ -144,8 +312,12 @@ function AppContent() {
             path="/"
             element={
               <DashboardPage
+                user={user}
+                publicOverview={publicOverview}
                 recordings={recordings}
-                onOpenUpload={() => setIsUploadOpen(true)}
+                onOpenUpload={handleRequestUpload}
+                onOpenLogin={() => navigate('/login')}
+                onOpenSignup={() => navigate('/signup')}
                 onSelectRecording={(rec) => setActiveRecordingId(rec.recording_id)}
                 onDeleteRecording={requestDeleteRecording}
                 onRetryRecording={handleRetryRecording}
@@ -153,55 +325,90 @@ function AppContent() {
             }
           />
           <Route
-            path="/recordings"
+            path="/features"
             element={
+              <FeaturesPage
+                publicOverview={publicOverview}
+                user={user}
+                onRequestUpload={handleRequestUpload}
+              />
+            }
+          />
+          <Route
+            path="/login"
+            element={
+              <AuthPage
+                mode="login"
+                user={user}
+                onAuthSuccess={(authedUser, pendingUpload) => handleAuthSuccess(authedUser, pendingUpload)}
+              />
+            }
+          />
+          <Route
+            path="/signup"
+            element={
+              <AuthPage
+                mode="signup"
+                user={user}
+                onAuthSuccess={(authedUser, pendingUpload) => handleAuthSuccess(authedUser, pendingUpload)}
+              />
+            }
+          />
+          <Route
+            path="/recordings"
+            element={renderPrivateElement(
               <RecordingsPage
                 recordings={recordings}
                 activeRecordingId={activeRecordingId}
                 onSelectRecording={(rec) => setActiveRecordingId(rec.recording_id)}
                 onDeleteRecording={requestDeleteRecording}
                 onRetryRecording={handleRetryRecording}
-                onOpenUpload={() => setIsUploadOpen(true)}
+                onOpenUpload={handleRequestUpload}
               />
-            }
+            )}
           />
           <Route
             path="/recordings/:id"
-            element={
+            element={renderPrivateElement(
               <RecordingWorkspacePage
                 recordings={recordings}
                 onDeleteRecording={requestDeleteRecording}
                 onRetryRecording={handleRetryRecording}
                 onUpdateRecording={handleUpdateRecording}
               />
-            }
+            )}
           />
           <Route
             path="/search"
-            element={
-              <SearchPage
-                recordings={recordings}
-              />
-            }
+            element={renderPrivateElement(<SearchPage recordings={recordings} />)}
           />
           <Route
             path="/settings"
-            element={
+            element={renderPrivateElement(
               <SettingsPage
                 isBackendOnline={isBackendOnline}
                 onRefreshHealth={setIsBackendOnline}
               />
-            }
+            )}
           />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </div>
 
-      {/* Upload Dialog Modal */}
+      {/* Upload Dialog Modal (only open when authenticated) */}
       <UploadDialog
-        open={isUploadOpen}
+        open={Boolean(user) && isUploadOpen}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={handleUploadSuccess}
+      />
+
+      {/* Authentication Modal */}
+      <AuthDialog
+        open={authDialog.open}
+        initialMode={authDialog.mode}
+        promptMessage={authDialog.promptMessage}
+        onClose={() => setAuthDialog((prev) => ({ ...prev, open: false, pendingUpload: false }))}
+        onSuccess={(authedUser) => handleAuthSuccess(authedUser, authDialog.pendingUpload)}
       />
 
       {/* Deletion Confirmation Dialog */}
@@ -212,7 +419,9 @@ function AppContent() {
         confirmLabel={isDeleting ? 'Deleting…' : 'Delete Recording'}
         confirmVariant="btn-danger"
         onConfirm={handleConfirmDelete}
-        onCancel={() => { if (!isDeleting) setDeleteTargetId(null); }}
+        onCancel={() => {
+          if (!isDeleting) setDeleteTargetId(null);
+        }}
       />
     </div>
   );

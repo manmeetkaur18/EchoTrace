@@ -13,6 +13,7 @@ if str(BACKEND_DIR) not in sys.path:
 from fastapi import status
 from fastapi.testclient import TestClient
 
+from app.dependencies.auth import get_current_user
 from app.main import app
 from app.services import media_service
 from app.services.registry_service import init_registry
@@ -34,8 +35,16 @@ class TestMediaAPI(unittest.TestCase):
         self.db_path = self.tmp_path / "test_registry.sqlite3"
         init_registry(db_path=self.db_path)
         media_service.init_recordings_table(db_path=self.db_path)
+        self.test_user = {
+            "id": "usr-media-test",
+            "name": "Media Tester",
+            "email": "media@example.com",
+            "created_at": 100.0,
+        }
+        app.dependency_overrides[get_current_user] = lambda: self.test_user
 
     def tearDown(self):
+        app.dependency_overrides.clear()
         self.temp_dir.cleanup()
 
     # -----------------------------------------------------------------------
@@ -46,8 +55,19 @@ class TestMediaAPI(unittest.TestCase):
         dummy_file = self.tmp_path / "test-rec-1.mp3"
         dummy_content = b"EchoTraceAudioByteStreamContent12345"
         dummy_file.write_bytes(dummy_content)
+        media_service.upsert_recording_meta(
+            recording_id="test-rec-1",
+            original_filename="test-rec-1.mp3",
+            media_type="audio",
+            status="ready",
+            owner_user_id=self.test_user["id"],
+            db_path=self.db_path,
+        )
 
-        with patch("app.api.media.get_media_file_path", return_value=dummy_file):
+        with (
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.get_media_file_path", return_value=dummy_file),
+        ):
             response = self.client.get("/media/stream/test-rec-1")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -60,8 +80,19 @@ class TestMediaAPI(unittest.TestCase):
         dummy_file = self.tmp_path / "test-rec-seek.mp4"
         dummy_content = b"0123456789abcdefghijklmnopqrstuvwxyz"
         dummy_file.write_bytes(dummy_content)
+        media_service.upsert_recording_meta(
+            recording_id="test-rec-seek",
+            original_filename="test-rec-seek.mp4",
+            media_type="video",
+            status="ready",
+            owner_user_id=self.test_user["id"],
+            db_path=self.db_path,
+        )
 
-        with patch("app.api.media.get_media_file_path", return_value=dummy_file):
+        with (
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.get_media_file_path", return_value=dummy_file),
+        ):
             response = self.client.get(
                 "/media/stream/test-rec-seek",
                 headers={"Range": "bytes=0-9"},
@@ -73,7 +104,10 @@ class TestMediaAPI(unittest.TestCase):
 
     def test_stream_media_not_found(self):
         """Streaming non-existent recording returns 404."""
-        with patch("app.api.media.get_media_file_path", return_value=None):
+        with (
+            patch("app.dependencies.auth.get_recording_meta", return_value=None),
+            patch("app.api.media.get_media_file_path", return_value=None),
+        ):
             response = self.client.get("/media/stream/nonexistent-id-123")
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
@@ -128,10 +162,11 @@ class TestMediaAPI(unittest.TestCase):
             status="ready",
             duration_seconds=120.0,
             chunk_count=5,
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
 
-        with patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
+        with patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
             response = self.client.get(f"/media/{rec_id}/status")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -143,7 +178,7 @@ class TestMediaAPI(unittest.TestCase):
 
     def test_get_recording_status_not_found(self):
         """GET /media/{recording_id}/status for non-existent recording returns 404."""
-        with patch("app.api.media.get_recording_meta", return_value=None):
+        with patch("app.dependencies.auth.get_recording_meta", return_value=None):
             response = self.client.get("/media/definitely-not-found-999/status")
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
@@ -151,6 +186,14 @@ class TestMediaAPI(unittest.TestCase):
     def test_get_recording_transcript(self):
         """GET /media/{recording_id}/transcript returns timestamped chunks."""
         rec_id = "test-transcript-rec"
+        media_service.upsert_recording_meta(
+            recording_id=rec_id,
+            original_filename="speech.mp3",
+            media_type="audio",
+            status="ready",
+            owner_user_id=self.test_user["id"],
+            db_path=self.db_path,
+        )
         mock_chunks = [
             {
                 "chunk_id": f"{rec_id}_000000",
@@ -174,7 +217,10 @@ class TestMediaAPI(unittest.TestCase):
             },
         ]
 
-        with patch("app.api.media.get_recording_transcript_chunks", return_value=mock_chunks):
+        with (
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.get_recording_transcript_chunks", return_value=mock_chunks),
+        ):
             response = self.client.get(f"/media/{rec_id}/transcript")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -186,7 +232,7 @@ class TestMediaAPI(unittest.TestCase):
         self.assertEqual(data["chunks"][0]["timestamp_range"], "00:00–00:10")
 
     def test_list_recordings(self):
-        """GET /media/recordings returns array of all recordings."""
+        """GET /media/recordings returns array of user's owned recordings."""
         media_service.upsert_recording_meta(
             recording_id="rec-list-1",
             original_filename="a.mp3",
@@ -194,6 +240,7 @@ class TestMediaAPI(unittest.TestCase):
             media_type="audio",
             file_size=1000,
             status="ready",
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
         media_service.upsert_recording_meta(
@@ -203,10 +250,11 @@ class TestMediaAPI(unittest.TestCase):
             media_type="video",
             file_size=2000,
             status="processing",
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
 
-        with patch("app.api.media.list_recordings_meta", side_effect=lambda: media_service.list_recordings_meta(db_path=self.db_path)):
+        with patch("app.api.media.list_recordings_meta", side_effect=lambda **kw: media_service.list_recordings_meta(**kw, db_path=self.db_path)):
             response = self.client.get("/media/recordings")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -389,7 +437,7 @@ class TestMediaAPI(unittest.TestCase):
     # -----------------------------------------------------------------------
     def test_delete_failed_recording_success(self):
         """DELETE /media/{recording_id} removes failed recording metadata and files."""
-        # 1. Seed failed recording metadata
+        # 1. Seed failed recording metadata owned by test user
         media_service.upsert_recording_meta(
             recording_id="rec-del-fail-1",
             original_filename="https://youtu.be/bad123",
@@ -398,6 +446,7 @@ class TestMediaAPI(unittest.TestCase):
             file_size=0,
             status="failed",
             error_message="YouTube downloading is restricted.",
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
 
@@ -406,7 +455,7 @@ class TestMediaAPI(unittest.TestCase):
         media_file.write_bytes(b"dummy")
 
         with patch("app.services.media_service.UPLOAD_DIR", self.tmp_path):
-            with patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
+            with patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
                 with patch("app.api.media.delete_recording_data", side_effect=lambda rid: media_service.delete_recording_data(rid, db_path=self.db_path)):
                     response = self.client.delete("/media/rec-del-fail-1")
 
@@ -423,10 +472,11 @@ class TestMediaAPI(unittest.TestCase):
             recording_id="rec-del-proc",
             original_filename="processing_lecture.mp4",
             status="processing",
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
 
-        with patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
+        with patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
             response = self.client.delete("/media/rec-del-proc")
 
         self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
@@ -434,7 +484,7 @@ class TestMediaAPI(unittest.TestCase):
 
     def test_delete_nonexistent_recording_returns_404(self):
         """Deleting a non-existent recording returns 404 Not Found."""
-        with patch("app.api.media.get_recording_meta", return_value=None):
+        with patch("app.dependencies.auth.get_recording_meta", return_value=None):
             response = self.client.delete("/media/rec-does-not-exist")
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)

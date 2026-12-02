@@ -11,6 +11,7 @@ if str(BACKEND_DIR) not in sys.path:
 from fastapi import HTTPException, status
 from fastapi.testclient import TestClient
 
+from app.dependencies.auth import get_current_user
 from app.main import app
 
 ENDPOINT = "/api/rag/ask"
@@ -53,11 +54,25 @@ MOCK_FALLBACK_RESPONSE = {
 
 
 class BaseRAGRouterTestCase(unittest.TestCase):
-    """Base test case initializing the FastAPI TestClient."""
+    """Base test case initializing the FastAPI TestClient with an authenticated test user."""
 
     @classmethod
     def setUpClass(cls):
         cls.client = TestClient(app)
+
+    def setUp(self):
+        super().setUp()
+        self.test_user = {
+            "id": "usr-rag-router-test",
+            "name": "RAG Tester",
+            "email": "rag@example.com",
+            "created_at": 100.0,
+        }
+        app.dependency_overrides[get_current_user] = lambda: self.test_user
+
+    def tearDown(self):
+        app.dependency_overrides.clear()
+        super().tearDown()
 
 
 # =====================================================================
@@ -155,10 +170,12 @@ class TestRAGRouterSuccess(BaseRAGRouterTestCase):
         self.assertEqual(first_source["text"], "The budget was approved with a 10% increase for research.")
         self.assertEqual(first_source["distance"], 0.35)
 
+    @patch("app.routers.rag.list_recordings_meta")
     @patch("app.routers.rag.answer_query")
-    def test_default_parameters_passed_to_answer_query(self, mock_answer):
-        """Verifies answer_query receives default recording_id=None and top_k=5."""
+    def test_default_parameters_passed_to_answer_query(self, mock_answer, mock_list_recs):
+        """Verifies answer_query receives default recording_id=None, top_k=5, and user-scoped recording IDs."""
         mock_answer.return_value = MOCK_EVIDENCE_RESPONSE
+        mock_list_recs.return_value = [{"recording_id": "rec-user-1"}]
 
         response = self.client.post(
             ENDPOINT,
@@ -170,13 +187,19 @@ class TestRAGRouterSuccess(BaseRAGRouterTestCase):
             query="What was discussed about the quarterly budget?",
             recording_id=None,
             top_k=5,
+            allowed_recording_ids=["rec-user-1"],
         )
 
+    @patch("app.routers.rag.require_owned_recording")
     @patch("app.routers.rag.save_qa_entry")
     @patch("app.routers.rag.answer_query")
-    def test_custom_parameters_passed_to_answer_query(self, mock_answer, mock_save):
+    def test_custom_parameters_passed_to_answer_query(self, mock_answer, mock_save, mock_owned):
         """Verifies custom recording_id and top_k are passed correctly to answer_query."""
         mock_answer.return_value = MOCK_EVIDENCE_RESPONSE
+        mock_owned.return_value = {
+            "recording_id": "rec-5aa51179-2c02-4def-ab08-015caf455998",
+            "owner_user_id": self.test_user["id"],
+        }
         mock_save.return_value = {"id": "qa-test-1", "created_at": 1700000000.0}
 
         response = self.client.post(
@@ -413,44 +436,51 @@ class TestRAGServiceResilience(unittest.TestCase):
         with_code_and_path = r"Use `\n` to split lines and check C:\notes for details."
         self.assertEqual(format_rag_answer(with_code_and_path), with_code_and_path)
 
+    @patch("app.routers.rag.save_qa_entry", return_value={"id": "qa-fmt-1", "created_at": 1700000000.0})
+    @patch("app.routers.rag.require_owned_recording")
     @patch("app.services.rag_service.get_groq_client")
     @patch("app.services.rag_service.search_transcript_chunks")
-    def test_rag_endpoint_normalizes_literal_newlines_and_preserves_evidence(self, mock_search, mock_groq):
+    def test_rag_endpoint_normalizes_literal_newlines_and_preserves_evidence(self, mock_search, mock_groq, mock_owned, mock_save):
         """End-to-end /api/rag/ask unescapes literal \\n in answer while keeping exact source timestamps."""
-        mock_search.return_value = [
-            {
-                "chunk_id": "rec-fmt_000000",
-                "recording_id": "rec-fmt",
-                "chunk_index": 0,
-                "start": 12.5,
-                "end": 42.0,
-                "text": "First point discussed. Second point discussed.",
-                "distance": 0.18,
-            }
-        ]
-        # LLM returns literal \\n\\n inside JSON string
-        double_escaped_answer = r"Here are the key takeaways:\n\n1. First point.\n2. Second point."
-        mock_choice = unittest.mock.MagicMock()
-        mock_choice.message.content = (
-            '{"answer": "' + double_escaped_answer.replace("\\", "\\\\") + '", '
-            '"used_source_indices": [1], "abstain": false}'
-        )
-        mock_groq.return_value.chat.completions.create.return_value.choices = [mock_choice]
+        mock_owned.return_value = {"recording_id": "rec-fmt", "owner_user_id": "usr-fmt"}
+        app.dependency_overrides[get_current_user] = lambda: {"id": "usr-fmt", "name": "Fmt", "email": "fmt@example.com", "created_at": 100.0}
+        try:
+            mock_search.return_value = [
+                {
+                    "chunk_id": "rec-fmt_000000",
+                    "recording_id": "rec-fmt",
+                    "chunk_index": 0,
+                    "start": 12.5,
+                    "end": 42.0,
+                    "text": "First point discussed. Second point discussed.",
+                    "distance": 0.18,
+                }
+            ]
+            # LLM returns literal \\n\\n inside JSON string
+            double_escaped_answer = r"Here are the key takeaways:\n\n1. First point.\n2. Second point."
+            mock_choice = unittest.mock.MagicMock()
+            mock_choice.message.content = (
+                '{"answer": "' + double_escaped_answer.replace("\\", "\\\\") + '", '
+                '"used_source_indices": [1], "abstain": false}'
+            )
+            mock_groq.return_value.chat.completions.create.return_value.choices = [mock_choice]
 
-        client = TestClient(app)
-        resp = client.post(ENDPOINT, json={"query": "What are the key points?", "recording_id": "rec-fmt"})
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        data = resp.json()
+            client = TestClient(app)
+            resp = client.post(ENDPOINT, json={"query": "What are the key points?", "recording_id": "rec-fmt"})
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            data = resp.json()
 
-        self.assertEqual(
-            data["answer"],
-            "Here are the key takeaways:\n\n1. First point.\n2. Second point.",
-        )
-        self.assertTrue(data["has_evidence"])
-        self.assertEqual(len(data["sources"]), 1)
-        self.assertEqual(data["sources"][0]["start"], 12.5)
-        self.assertEqual(data["sources"][0]["end"], 42.0)
-        self.assertEqual(data["sources"][0]["timestamp_range"], "00:12–00:42")
+            self.assertEqual(
+                data["answer"],
+                "Here are the key takeaways:\n\n1. First point.\n2. Second point.",
+            )
+            self.assertTrue(data["has_evidence"])
+            self.assertEqual(len(data["sources"]), 1)
+            self.assertEqual(data["sources"][0]["start"], 12.5)
+            self.assertEqual(data["sources"][0]["end"], 42.0)
+            self.assertEqual(data["sources"][0]["timestamp_range"], "00:12–00:42")
+        finally:
+            app.dependency_overrides.clear()
 
 
 # =====================================================================

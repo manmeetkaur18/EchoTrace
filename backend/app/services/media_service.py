@@ -194,6 +194,7 @@ def init_recordings_table(db_path: Optional[Union[str, Path]] = None) -> None:
                     source_url TEXT,
                     thumbnail_url TEXT,
                     platform TEXT,
+                    owner_user_id TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -207,9 +208,14 @@ def init_recordings_table(db_path: Optional[Union[str, Path]] = None) -> None:
                 ("source_url", "TEXT"),
                 ("thumbnail_url", "TEXT"),
                 ("platform", "TEXT"),
+                ("owner_user_id", "TEXT"),
             ):
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE recordings_meta ADD COLUMN {col_name} {col_type};")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_recordings_meta_owner "
+                "ON recordings_meta (owner_user_id, created_at DESC);"
+            )
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
@@ -230,6 +236,7 @@ def upsert_recording_meta(
     source_url: Optional[str] = None,
     thumbnail_url: Optional[str] = None,
     platform: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
     clear_error: bool = False,
     db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
@@ -264,9 +271,9 @@ def upsert_recording_meta(
                     INSERT INTO recordings_meta (
                         recording_id, original_filename, saved_filename, media_type,
                         file_size, status, duration_seconds, chunk_count, error_message,
-                        processing_stage, source_url, thumbnail_url, platform,
+                        processing_stage, source_url, thumbnail_url, platform, owner_user_id,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         clean_id,
@@ -282,6 +289,7 @@ def upsert_recording_meta(
                         source_url,
                         thumbnail_url,
                         platform,
+                        owner_user_id,
                         now,
                         now,
                     ),
@@ -347,11 +355,12 @@ def upsert_recording_meta(
 def find_recording_by_source_url(
     source_url: str,
     statuses: Tuple[str, ...] = ("processing", "ready"),
+    owner_user_id: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Finds an existing recording matching the given source_url in one of the target statuses,
-    preventing duplicate concurrent or redundant URL downloads.
+    Finds an existing recording matching the given source_url scoped strictly to owner_user_id
+    when provided, preventing cross-user data leakage or duplicate downloads within one account.
     """
     from app.services.registry_service import get_db_connection
 
@@ -362,11 +371,18 @@ def find_recording_by_source_url(
     init_recordings_table(db_path)
     placeholders = ", ".join("?" for _ in statuses)
     with get_db_connection(db_path) as conn:
-        cursor = conn.execute(
-            f"SELECT * FROM recordings_meta WHERE source_url = ? AND status IN ({placeholders}) "
-            f"ORDER BY created_at DESC LIMIT 1;",
-            (clean_url, *statuses),
-        )
+        if owner_user_id is not None:
+            cursor = conn.execute(
+                f"SELECT * FROM recordings_meta WHERE source_url = ? AND owner_user_id = ? "
+                f"AND status IN ({placeholders}) ORDER BY created_at DESC LIMIT 1;",
+                (clean_url, owner_user_id, *statuses),
+            )
+        else:
+            cursor = conn.execute(
+                f"SELECT * FROM recordings_meta WHERE source_url = ? AND status IN ({placeholders}) "
+                f"ORDER BY created_at DESC LIMIT 1;",
+                (clean_url, *statuses),
+            )
         row = cursor.fetchone()
         return dict(row) if row is not None else None
 
@@ -419,18 +435,28 @@ def get_recording_meta(
     return None
 
 
-def list_recordings_meta(db_path: Optional[Union[str, Path]] = None) -> List[Dict[str, Any]]:
+def list_recordings_meta(
+    owner_user_id: Optional[str] = None,
+    db_path: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, Any]]:
     """
-    Lists all recorded media metadata, sorted by creation timestamp descending.
+    Lists recorded media metadata, scoped to owner_user_id when provided,
+    sorted by creation timestamp descending.
     """
     from app.services.registry_service import get_db_connection
 
     init_recordings_table(db_path)
 
     with get_db_connection(db_path) as conn:
-        cursor = conn.execute(
-            "SELECT * FROM recordings_meta ORDER BY created_at DESC;"
-        )
+        if owner_user_id is not None:
+            cursor = conn.execute(
+                "SELECT * FROM recordings_meta WHERE owner_user_id = ? ORDER BY created_at DESC;",
+                (owner_user_id,),
+            )
+        else:
+            cursor = conn.execute(
+                "SELECT * FROM recordings_meta ORDER BY created_at DESC;"
+            )
         return [dict(row) for row in cursor.fetchall()]
 
 

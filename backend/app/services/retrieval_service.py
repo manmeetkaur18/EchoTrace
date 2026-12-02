@@ -158,6 +158,7 @@ def search_transcript_chunks(
     top_k: int = 5,
     db_path: Optional[Union[str, Path]] = None,
     collection: Optional[Collection] = None,
+    allowed_recording_ids: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """
     Searches indexed transcript chunks using vector similarity (cosine distance).
@@ -228,8 +229,16 @@ def search_transcript_chunks(
         raise ValueError(f"top_k must be a positive integer greater than 0, got {top_k}.")
 
     # ---------------------------------------------------------
-    # 2. Resolve Active Version from Registry
+    # 2. Resolve Active Version & User Recording Scope
     # ---------------------------------------------------------
+    allowed_set: Optional[set] = None
+    if allowed_recording_ids is not None:
+        allowed_set = {str(r).strip() for r in allowed_recording_ids if str(r).strip()}
+        if not allowed_set:
+            return []
+        if clean_recording_id is not None and clean_recording_id not in allowed_set:
+            return []
+
     where_filter: Optional[Dict[str, Any]] = None
     active_versions_map: Optional[Dict[str, str]] = None
 
@@ -276,12 +285,18 @@ def search_transcript_chunks(
                 clean_recording_id,
             )
     else:
-        # Global search: load active versions mapping to filter out inactive chunks post-query
+        # Global or user-scoped multi-recording search: load active versions map
         try:
             active_versions_map = list_active_versions(db_path=db_path)
         except Exception as exc:
             logger.error("Failed to query active versions map for global retrieval: %s", exc)
             raise RuntimeError("Active-version registry unavailable for vector search.") from exc
+
+        if allowed_set is not None:
+            if len(allowed_set) == 1:
+                where_filter = {"recording_id": next(iter(allowed_set))}
+            else:
+                where_filter = {"recording_id": {"$in": sorted(allowed_set)}}
 
     # ---------------------------------------------------------
     # 3. ChromaDB Collection Access & Empty Collection Check
@@ -397,6 +412,8 @@ def search_transcript_chunks(
             active_versions_map=active_versions_map,
         )
         if validated is not None:
+            if allowed_set is not None and validated["recording_id"] not in allowed_set:
+                continue
             formatted_results.append(validated)
 
     logger.info(

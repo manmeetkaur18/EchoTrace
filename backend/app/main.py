@@ -1,6 +1,8 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.media import router as media_router
+from app.routers.auth import router as auth_router
+from app.routers.public import router as public_router
 from app.routers.rag import router as rag_router
 
 app = FastAPI(
@@ -31,6 +33,8 @@ app.add_middleware(
 )
 
 # Register API routers
+app.include_router(auth_router)
+app.include_router(public_router)
 app.include_router(media_router)
 app.include_router(rag_router)
 

@@ -112,7 +112,7 @@ def _row_to_history_dict(row: Any) -> Dict[str, Any]:
 
 
 def init_qa_history_table(db_path: Optional[Union[str, Path]] = None) -> None:
-    """Ensure the `qa_history` table and indexes exist in SQLite."""
+    """Ensure the `qa_history` table and indexes exist in SQLite (with safe column migration)."""
     with get_db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
@@ -121,6 +121,7 @@ def init_qa_history_table(db_path: Optional[Union[str, Path]] = None) -> None:
                 CREATE TABLE IF NOT EXISTS qa_history (
                     id TEXT PRIMARY KEY,
                     recording_id TEXT NOT NULL,
+                    owner_user_id TEXT,
                     question TEXT NOT NULL,
                     answer TEXT NOT NULL,
                     evidence TEXT NOT NULL DEFAULT '[]',
@@ -130,6 +131,11 @@ def init_qa_history_table(db_path: Optional[Union[str, Path]] = None) -> None:
                 );
                 """
             )
+            col_cursor = conn.execute("PRAGMA table_info(qa_history);")
+            existing_cols = {row["name"] for row in col_cursor.fetchall()}
+            if "owner_user_id" not in existing_cols:
+                conn.execute("ALTER TABLE qa_history ADD COLUMN owner_user_id TEXT;")
+
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_qa_history_recording_id "
                 "ON qa_history (recording_id);"
@@ -141,6 +147,10 @@ def init_qa_history_table(db_path: Optional[Union[str, Path]] = None) -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_qa_history_recording_created "
                 "ON qa_history (recording_id, created_at ASC);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_qa_history_owner_rec "
+                "ON qa_history (owner_user_id, recording_id, created_at ASC);"
             )
             conn.execute("COMMIT;")
         except Exception:
@@ -175,6 +185,7 @@ def save_qa_entry(
     evidence: Optional[List[Dict[str, Any]]] = None,
     has_evidence: bool = True,
     require_recording_exists: bool = False,
+    owner_user_id: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
@@ -202,13 +213,14 @@ def save_qa_entry(
             conn.execute(
                 """
                 INSERT INTO qa_history (
-                    id, recording_id, question, answer, evidence, has_evidence, created_at, updated_at
+                    id, recording_id, owner_user_id, question, answer, evidence, has_evidence, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     entry_id,
                     clean_recording_id,
+                    owner_user_id,
                     question.strip(),
                     answer,
                     evidence_json,
@@ -225,6 +237,7 @@ def save_qa_entry(
     return {
         "id": entry_id,
         "recording_id": clean_recording_id,
+        "owner_user_id": owner_user_id,
         "question": question.strip(),
         "answer": answer,
         "evidence": sanitized_evidence,
@@ -238,10 +251,12 @@ def get_qa_history(
     recording_id: str,
     limit: int = 100,
     offset: int = 0,
+    owner_user_id: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
     Return chronological Q&A history for a recording along with total item count.
+    When owner_user_id is specified, returns strictly rows owned by that user.
     """
     clean_recording_id = validate_recording_id(recording_id)
     if limit < 1 or limit > 500:
@@ -252,22 +267,40 @@ def get_qa_history(
     init_qa_history_table(db_path)
 
     with get_db_connection(db_path) as conn:
-        count_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM qa_history WHERE recording_id = ?;",
-            (clean_recording_id,),
-        ).fetchone()
-        total = int(count_row["cnt"]) if count_row else 0
+        if owner_user_id is not None:
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM qa_history WHERE recording_id = ? AND owner_user_id = ?;",
+                (clean_recording_id, owner_user_id),
+            ).fetchone()
+            total = int(count_row["cnt"]) if count_row else 0
 
-        rows = conn.execute(
-            """
-            SELECT id, recording_id, question, answer, evidence, has_evidence, created_at, updated_at
-            FROM qa_history
-            WHERE recording_id = ?
-            ORDER BY created_at ASC, rowid ASC
-            LIMIT ? OFFSET ?;
-            """,
-            (clean_recording_id, limit, offset),
-        ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT id, recording_id, question, answer, evidence, has_evidence, created_at, updated_at
+                FROM qa_history
+                WHERE recording_id = ? AND owner_user_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT ? OFFSET ?;
+                """,
+                (clean_recording_id, owner_user_id, limit, offset),
+            ).fetchall()
+        else:
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM qa_history WHERE recording_id = ?;",
+                (clean_recording_id,),
+            ).fetchone()
+            total = int(count_row["cnt"]) if count_row else 0
+
+            rows = conn.execute(
+                """
+                SELECT id, recording_id, question, answer, evidence, has_evidence, created_at, updated_at
+                FROM qa_history
+                WHERE recording_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT ? OFFSET ?;
+                """,
+                (clean_recording_id, limit, offset),
+            ).fetchall()
 
     return {
         "recording_id": clean_recording_id,
@@ -280,22 +313,25 @@ def get_qa_history(
 
 def delete_qa_entry(
     history_id: str,
+    owner_user_id: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
-    Delete a single Q&A history entry by ID. Raises KeyError if not found.
+    Delete a single Q&A history entry by ID. Raises KeyError if not found,
+    or PermissionError if owned by a different user.
     """
     clean_history_id = validate_history_id(history_id)
     init_qa_history_table(db_path)
 
     not_found = False
+    forbidden = False
     recording_id = ""
 
     with get_db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
             row = conn.execute(
-                "SELECT id, recording_id FROM qa_history WHERE id = ?;",
+                "SELECT id, recording_id, owner_user_id FROM qa_history WHERE id = ?;",
                 (clean_history_id,),
             ).fetchone()
             if row is None:
@@ -303,8 +339,19 @@ def delete_qa_entry(
                 conn.execute("ROLLBACK;")
             else:
                 recording_id = row["recording_id"]
-                conn.execute("DELETE FROM qa_history WHERE id = ?;", (clean_history_id,))
-                conn.execute("COMMIT;")
+                row_owner = row["owner_user_id"]
+                if owner_user_id is not None and row_owner != owner_user_id:
+                    # Also check owning recording in case legacy/null qa_history belongs to user's recording
+                    rec_meta = get_recording_meta(recording_id, db_path=db_path) if row_owner is None else None
+                    if not rec_meta or rec_meta.get("owner_user_id") != owner_user_id:
+                        forbidden = True
+                        conn.execute("ROLLBACK;")
+                    else:
+                        conn.execute("DELETE FROM qa_history WHERE id = ?;", (clean_history_id,))
+                        conn.execute("COMMIT;")
+                else:
+                    conn.execute("DELETE FROM qa_history WHERE id = ?;", (clean_history_id,))
+                    conn.execute("COMMIT;")
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK;")
@@ -312,6 +359,8 @@ def delete_qa_entry(
 
     if not_found:
         raise KeyError(f"Q&A history item '{clean_history_id}' not found.")
+    if forbidden:
+        raise PermissionError("You do not have permission to delete this Q&A history item.")
 
     return {
         "deleted": True,
@@ -322,6 +371,7 @@ def delete_qa_entry(
 
 def clear_recording_qa_history(
     recording_id: str,
+    owner_user_id: Optional[str] = None,
     db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
@@ -334,10 +384,16 @@ def clear_recording_qa_history(
     with get_db_connection(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE;")
         try:
-            cursor = conn.execute(
-                "DELETE FROM qa_history WHERE recording_id = ?;",
-                (clean_recording_id,),
-            )
+            if owner_user_id is not None:
+                cursor = conn.execute(
+                    "DELETE FROM qa_history WHERE recording_id = ? AND owner_user_id = ?;",
+                    (clean_recording_id, owner_user_id),
+                )
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM qa_history WHERE recording_id = ?;",
+                    (clean_recording_id,),
+                )
             deleted_count = int(cursor.rowcount or 0)
             conn.execute("COMMIT;")
         except Exception:

@@ -1,0 +1,281 @@
+import io
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_DIR = Path(__file__).resolve().parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from fastapi import status
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.services import auth_service, media_service, qa_history_service, registry_service
+
+
+class TestAuthAndUserIsolation(unittest.TestCase):
+    """
+    End-to-end tests for public dashboard overview, authentication lifecycle
+    (signup, login, logout, /me), HTTP 401 enforcement, per-user recording/transcript/
+    Q&A isolation, Chroma retrieval scoping, and safe migration of legacy records.
+    """
+
+    def setUp(self):
+        self.tmp_dir = tempfile.mkdtemp(prefix="echotrace_auth_iso_")
+        self.tmp_path = Path(self.tmp_dir)
+        self.db_path = self.tmp_path / "registry.sqlite3"
+        self.upload_dir = self.tmp_path / "uploads"
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+
+        registry_service.init_registry(self.db_path)
+        auth_service.init_auth_tables(self.db_path)
+        media_service.init_recordings_table(self.db_path)
+        qa_history_service.init_qa_history_table(self.db_path)
+
+        app.dependency_overrides.clear()
+        self.patchers = [
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.media_service.UPLOAD_DIR", self.upload_dir),
+            patch("app.api.media.ingest_recording", return_value={"status": "success"}),
+        ]
+        for p in self.patchers:
+            p.start()
+
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        app.dependency_overrides.clear()
+        for p in reversed(self.patchers):
+            p.stop()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def _signup(self, name: str, email: str, password: str = "StrongPass123!"):
+        client = TestClient(app)
+        res = client.post(
+            "/api/auth/signup",
+            json={"name": name, "email": email, "password": password},
+        )
+        return client, res
+
+    def test_1_public_overview_accessible_without_login_and_exposes_no_private_data(self):
+        # Seed private data belonging to a user and legacy data
+        _, signup_res = self._signup("Alice", "alice@example.com")
+        self.assertEqual(signup_res.status_code, status.HTTP_201_CREATED)
+        alice_id = signup_res.json()["user"]["id"]
+
+        media_service.upsert_recording_meta(
+            recording_id="rec-secret-alice",
+            original_filename="super_secret_board_meeting.mp4",
+            status="ready",
+            owner_user_id=alice_id,
+            db_path=self.db_path,
+        )
+
+        # Unauthenticated visitor hits public endpoints
+        anon = TestClient(app)
+        home_res = anon.get("/")
+        self.assertEqual(home_res.status_code, status.HTTP_200_OK)
+
+        pub_res = anon.get("/api/public/overview")
+        self.assertEqual(pub_res.status_code, status.HTTP_200_OK)
+        pub_data = pub_res.json()
+        self.assertTrue(pub_data["is_demo"])
+        self.assertTrue(pub_data["demo_recording"]["is_demo"])
+        self.assertNotIn("super_secret_board_meeting", pub_res.text)
+        self.assertNotIn("rec-secret-alice", pub_res.text)
+        self.assertNotIn("alice@example.com", pub_res.text)
+
+    def test_2_3_4_5_unauthenticated_requests_rejected_with_401(self):
+        anon = TestClient(app)
+        audio = io.BytesIO(b"ID3\x03\x00\x00\x00" + b"\x00" * 50)
+
+        # Upload media blocked -> 401
+        r_up = anon.post("/media/upload", files={"file": ("clip.mp3", audio, "audio/mpeg")})
+        self.assertEqual(r_up.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # URL preview and URL ingest blocked -> 401
+        r_prev = anon.post("/media/url/preview", json={"url": "https://example.com/v.mp4"})
+        self.assertEqual(r_prev.status_code, status.HTTP_401_UNAUTHORIZED)
+        r_url = anon.post("/media/url", json={"url": "https://example.com/v.mp4"})
+        self.assertEqual(r_url.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Private list, status, transcript, stream, delete, RAG, Q&A history blocked -> 401
+        self.assertEqual(anon.get("/media/recordings").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.get("/media/any-id/status").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.get("/media/any-id/transcript").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.get("/media/stream/any-id").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.delete("/media/any-id").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.post("/api/rag/ask", json={"query": "hello"}).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.get("/api/rag/history/any-id").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.delete("/api/rag/history/recording/any-id").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.delete("/api/rag/history/qa-123").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.get("/api/auth/me").status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_6_7_8_user_isolation_across_recordings_transcripts_rag_and_qa_history(self):
+        client_a, res_a = self._signup("User Alpha", "alpha@example.com")
+        client_b, res_b = self._signup("User Beta", "beta@example.com")
+        self.assertEqual(res_a.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_b.status_code, status.HTTP_201_CREATED)
+
+        # User Alpha uploads a recording
+        audio = io.BytesIO(b"ID3\x03\x00\x00\x00" + b"\x00" * 120)
+        up_res = client_a.post(
+            "/media/upload?async_process=false",
+            files={"file": ("alpha_notes.mp3", audio, "audio/mpeg")},
+        )
+        self.assertEqual(up_res.status_code, status.HTTP_201_CREATED)
+        rec_a = up_res.json()["recording_id"]
+
+        # User Alpha sees their recording; User Beta sees empty list
+        list_a = client_a.get("/media/recordings")
+        self.assertEqual(list_a.status_code, status.HTTP_200_OK)
+        self.assertEqual([r["recording_id"] for r in list_a.json()], [rec_a])
+
+        list_b = client_b.get("/media/recordings")
+        self.assertEqual(list_b.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_b.json(), [])
+
+        # User Alpha can ask a question & save Q&A history on rec_a
+        with patch("app.routers.rag.answer_query") as mock_answer:
+            mock_answer.return_value = {
+                "query": "What is in alpha notes?",
+                "answer": "Confidential alpha budget details.",
+                "has_evidence": True,
+                "sources": [
+                    {
+                        "chunk_id": f"{rec_a}_000000",
+                        "recording_id": rec_a,
+                        "chunk_index": 0,
+                        "start": 0.0,
+                        "end": 12.0,
+                        "timestamp_range": "00:00–00:12",
+                        "text": "Confidential alpha budget details.",
+                        "distance": 0.12,
+                    }
+                ],
+            }
+            ask_a = client_a.post(
+                "/api/rag/ask",
+                json={"query": "What is in alpha notes?", "recording_id": rec_a},
+            )
+            self.assertEqual(ask_a.status_code, status.HTTP_200_OK)
+            qa_id = ask_a.json()["history_id"]
+
+        # User Alpha sees their Q&A history
+        hist_a = client_a.get(f"/api/rag/history/{rec_a}")
+        self.assertEqual(hist_a.status_code, status.HTTP_200_OK)
+        self.assertEqual(hist_a.json()["total"], 1)
+
+        # User Beta is strictly blocked (HTTP 403) from ALL of User Alpha's resources
+        self.assertEqual(client_b.get(f"/media/{rec_a}/status").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(client_b.get(f"/media/{rec_a}/transcript").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(client_b.get(f"/media/stream/{rec_a}").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(client_b.delete(f"/media/{rec_a}").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(
+            client_b.post("/api/rag/ask", json={"query": "Leak?", "recording_id": rec_a}).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(client_b.get(f"/api/rag/history/{rec_a}").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(client_b.delete(f"/api/rag/history/recording/{rec_a}").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(client_b.delete(f"/api/rag/history/{qa_id}").status_code, status.HTTP_403_FORBIDDEN)
+
+        # Global RAG search for User Beta scopes allowed_recording_ids strictly to []
+        with patch("app.routers.rag.answer_query") as mock_global_answer:
+            mock_global_answer.return_value = {
+                "query": "Alpha?",
+                "answer": "No evidence",
+                "has_evidence": False,
+                "sources": [],
+            }
+            client_b.post("/api/rag/ask", json={"query": "Alpha?"})
+            self.assertEqual(mock_global_answer.call_args.kwargs["allowed_recording_ids"], [])
+
+    def test_legacy_records_preserved_on_migration_and_never_exposed_to_new_users(self):
+        # Simulate pre-auth legacy SQLite table without owner_user_id column
+        legacy_db = self.tmp_path / "legacy_migration.sqlite3"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.execute(
+            """
+            CREATE TABLE recordings_meta (
+                recording_id TEXT PRIMARY KEY,
+                original_filename TEXT NOT NULL,
+                saved_filename TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO recordings_meta VALUES (
+                'legacy-rec-1', 'old_video.mp4', 'legacy-rec-1.mp4', 'video', 4096, 'ready', 10.0, 10.0
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        # Run migration idempotently
+        media_service.init_recordings_table(legacy_db)
+
+        # Legacy record is still intact in DB (not deleted)
+        preserved = media_service.get_recording_meta("legacy-rec-1", db_path=legacy_db)
+        self.assertIsNotNone(preserved)
+        self.assertIsNone(preserved["owner_user_id"])
+
+        # Newly registered user listing does NOT see legacy record
+        session = auth_service.signup_user("New User", "new@example.com", "StrongPass123!", db_path=legacy_db)
+        user_recordings = media_service.list_recordings_meta(
+            owner_user_id=session["user"]["id"],
+            db_path=legacy_db,
+        )
+        self.assertEqual(user_recordings, [])
+
+    def test_9_10_login_logout_session_revocation_and_public_dashboard_after_logout(self):
+        client, signup_res = self._signup("Bob", "bob@example.com", "MySecretPw99")
+        self.assertEqual(signup_res.status_code, status.HTTP_201_CREATED)
+
+        # Duplicate email rejected cleanly with 409
+        _, dup_res = self._signup("Bob 2", "BOB@example.com", "AnotherPass99")
+        self.assertEqual(dup_res.status_code, status.HTTP_409_CONFLICT)
+
+        # Authenticated /me succeeds
+        me_res = client.get("/api/auth/me")
+        self.assertEqual(me_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(me_res.json()["email"], "bob@example.com")
+
+        # Logout revokes session
+        out_res = client.post("/api/auth/logout")
+        self.assertEqual(out_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(client.get("/api/auth/me").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(client.get("/media/recordings").status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Public dashboard remains accessible after logout
+        pub_after_logout = client.get("/api/public/overview")
+        self.assertEqual(pub_after_logout.status_code, status.HTTP_200_OK)
+
+        # Bad password fails; correct password logs back in
+        bad_login = client.post(
+            "/api/auth/login",
+            json={"email": "bob@example.com", "password": "WrongPassword"},
+        )
+        self.assertEqual(bad_login.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        good_login = client.post(
+            "/api/auth/login",
+            json={"email": "bob@example.com", "password": "MySecretPw99"},
+        )
+        self.assertEqual(good_login.status_code, status.HTTP_200_OK)
+        self.assertEqual(client.get("/api/auth/me").status_code, status.HTTP_200_OK)
+
+
+if __name__ == "__main__":
+    unittest.main()

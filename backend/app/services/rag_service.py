@@ -321,6 +321,7 @@ def answer_query(
     query: str,
     recording_id: Optional[str] = None,
     top_k: int = DEFAULT_TOP_K,
+    allowed_recording_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Executes an evidence-grounded Retrieval-Augmented Generation (RAG) query.
@@ -394,11 +395,15 @@ def answer_query(
         clean_recording_id,
     )
 
-    semantic_chunks = search_transcript_chunks(
-        query=clean_query,
-        recording_id=clean_recording_id,
-        top_k=effective_top_k,
-    )
+    search_kwargs: Dict[str, Any] = {
+        "query": clean_query,
+        "recording_id": clean_recording_id,
+        "top_k": effective_top_k,
+    }
+    if allowed_recording_ids is not None:
+        search_kwargs["allowed_recording_ids"] = allowed_recording_ids
+
+    semantic_chunks = search_transcript_chunks(**search_kwargs)
 
     # ---------------------------------------------------------
     # 3. Short-Circuit if No Chunks Retrieved

@@ -1,10 +1,12 @@
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+
+from app.dependencies.auth import get_current_user, require_owned_recording
 
 from app.services.media_service import (
     ALLOWED_EXTENSIONS,
@@ -223,16 +225,17 @@ async def upload_media(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     async_process: bool = Query(True, description="Process ingestion asynchronously in background."),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> MediaUploadResponse:
     """
-    Receives an uploaded audio or video file, streams it to disk, stores metadata,
-    and triggers the transcription and ChromaDB ingestion pipeline.
+    Receives an uploaded audio or video file, streams it to disk, stores metadata
+    bound to the authenticated user, and triggers the transcription and ChromaDB pipeline.
     """
     # 1. Stream file securely to disk
     saved_media = await save_uploaded_media(file)
     recording_id = Path(saved_media["saved_filename"]).stem
 
-    # 2. Record initial metadata
+    # 2. Record initial metadata owned by the authenticated user
     upsert_recording_meta(
         recording_id=recording_id,
         original_filename=saved_media["original_filename"],
@@ -240,6 +243,7 @@ async def upload_media(
         media_type=saved_media["media_type"],
         file_size=saved_media["file_size"],
         status="processing",
+        owner_user_id=current_user["id"],
     )
 
     # 3. Trigger ingestion (async via BackgroundTasks, or offload synchronous work to threadpool)
@@ -269,7 +273,10 @@ async def upload_media(
     status_code=status.HTTP_200_OK,
     summary="Inspect a URL and retrieve source metadata preview",
 )
-async def preview_url_endpoint(payload: UrlPreviewRequest) -> UrlPreviewResponse:
+async def preview_url_endpoint(
+    payload: UrlPreviewRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> UrlPreviewResponse:
     """
     Validates URL security and resolves source metadata (title, thumbnail, platform,
     duration, and download availability) without downloading media.
@@ -309,9 +316,11 @@ async def ingest_url_endpoint(
     payload: UrlIngestRequest,
     background_tasks: BackgroundTasks,
     async_process: bool = Query(True),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
-    Ingests media from a secure URL (direct media, podcast RSS, or compatible video source).
+    Ingests media from a secure URL (direct media, podcast RSS, or compatible video source)
+    owned by the authenticated user.
     """
     import uuid
     from app.services.url_ingestion_service import validate_url_security
@@ -328,9 +337,13 @@ async def ingest_url_endpoint(
             detail=sanitize_error_message(sec_err) or "Invalid or restricted URL.",
         )
 
-    # Duplicate ingestion guard (unless force=True or retrying an explicit recording_id)
+    # Duplicate ingestion guard strictly scoped to the same user
     if not payload.force and not payload.recording_id:
-        existing = find_recording_by_source_url(safe_url, statuses=("processing", "ready"))
+        existing = find_recording_by_source_url(
+            safe_url,
+            statuses=("processing", "ready"),
+            owner_user_id=current_user["id"],
+        )
         if existing:
             return {
                 "success": True,
@@ -345,6 +358,12 @@ async def ingest_url_endpoint(
             rec_id = validate_recording_id(payload.recording_id)
         except ValueError as val_err:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+        existing_by_id = get_recording_meta(rec_id)
+        if existing_by_id and existing_by_id.get("owner_user_id") != current_user["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to overwrite this recording.",
+            )
     else:
         rec_id = str(uuid.uuid4())
 
@@ -360,6 +379,7 @@ async def ingest_url_endpoint(
         status="processing",
         processing_stage="validating_url",
         source_url=safe_url,
+        owner_user_id=current_user["id"],
         clear_error=True,
     )
 
@@ -397,21 +417,13 @@ async def retry_recording_endpoint(
     recording_id: str,
     background_tasks: BackgroundTasks,
     async_process: bool = Query(True),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
     Safely retries a failed URL-based ingestion in place without creating duplicate records.
     """
-    try:
-        clean_id = validate_recording_id(recording_id)
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
-
-    meta = get_recording_meta(clean_id)
-    if not meta:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Recording '{clean_id}' not found.",
-        )
+    meta = require_owned_recording(recording_id, current_user["id"])
+    clean_id = meta["recording_id"]
 
     if meta.get("status") == "processing":
         raise HTTPException(
@@ -470,13 +482,15 @@ async def retry_recording_endpoint(
 @router.get(
     "/recordings",
     response_model=List[RecordingStatusResponse],
-    summary="List all recordings and their processing statuses",
+    summary="List authenticated user's recordings and their processing statuses",
 )
-async def list_recordings() -> List[RecordingStatusResponse]:
+async def list_recordings(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> List[RecordingStatusResponse]:
     """
-    Returns a list of all uploaded recordings and their current status.
+    Returns recordings owned by the authenticated user.
     """
-    records = list_recordings_meta()
+    records = list_recordings_meta(owner_user_id=current_user["id"])
     return [RecordingStatusResponse(**r) for r in records]
 
 
@@ -490,20 +504,14 @@ async def list_recordings() -> List[RecordingStatusResponse]:
     response_model=RecordingStatusResponse,
     include_in_schema=False,
 )
-async def get_status(recording_id: str) -> RecordingStatusResponse:
+async def get_status(
+    recording_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> RecordingStatusResponse:
     """
-    Returns the processing status, duration, chunk count, and any error message for a recording.
+    Returns the processing status, duration, chunk count, and any error message for an owned recording.
     """
-    try:
-        meta = get_recording_meta(recording_id)
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
-
-    if not meta:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Recording '{recording_id}' not found.",
-        )
+    meta = require_owned_recording(recording_id, current_user["id"])
     return RecordingStatusResponse(**meta)
 
 
@@ -512,17 +520,19 @@ async def get_status(recording_id: str) -> RecordingStatusResponse:
     response_model=RecordingTranscriptResponse,
     summary="Get timestamped transcript chunks for a recording",
 )
-async def get_transcript(recording_id: str) -> RecordingTranscriptResponse:
+async def get_transcript(
+    recording_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> RecordingTranscriptResponse:
     """
-    Retrieves all indexed transcript chunks for a recording from ChromaDB.
+    Retrieves all indexed transcript chunks for an owned recording from ChromaDB.
     """
-    try:
-        chunks = get_recording_transcript_chunks(recording_id)
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+    meta = require_owned_recording(recording_id, current_user["id"])
+    clean_id = meta["recording_id"]
+    chunks = get_recording_transcript_chunks(clean_id)
 
     return RecordingTranscriptResponse(
-        recording_id=recording_id,
+        recording_id=clean_id,
         chunk_count=len(chunks),
         chunks=chunks,
     )
@@ -537,23 +547,21 @@ async def get_transcript(recording_id: str) -> RecordingTranscriptResponse:
     summary="Stream recording media file",
     include_in_schema=False,
 )
-async def stream_media(recording_id: str) -> FileResponse:
+async def stream_media(
+    recording_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> FileResponse:
     """
-    Serves the original audio or video file supporting standard HTTP Range requests (206 Partial Content).
-    Enables seeking in HTML5 audio and video players when users click evidence timestamps.
+    Serves the original audio or video file for an owned recording supporting HTTP Range requests.
     """
-    try:
-        file_path = get_media_file_path(recording_id)
-    except ValueError as val_err:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(val_err),
-        )
+    meta = require_owned_recording(recording_id, current_user["id"])
+    clean_id = meta["recording_id"]
+    file_path = get_media_file_path(clean_id)
 
     if not file_path or not file_path.is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Media file not found for recording '{recording_id}'.",
+            detail=f"Media file not found for recording '{clean_id}'.",
         )
 
     media_type = MIME_TYPES.get(file_path.suffix.lower(), "application/octet-stream")
@@ -568,26 +576,17 @@ async def stream_media(recording_id: str) -> FileResponse:
     "/{recording_id}",
     summary="Delete a recording, its metadata, media files, and vector chunks",
 )
-async def delete_recording_endpoint(recording_id: str) -> Dict[str, Any]:
+async def delete_recording_endpoint(
+    recording_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
     """
-    Deletes a failed (or completed) recording, removing its metadata from SQLite,
+    Deletes an owned recording, removing its metadata from SQLite,
     pruning its vectors from ChromaDB, and unlinking associated media files from disk.
     Rejects deletion if recording is actively processing.
     """
-    try:
-        clean_id = validate_recording_id(recording_id)
-    except ValueError as val_err:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(val_err),
-        )
-
-    meta = get_recording_meta(clean_id)
-    if not meta:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Recording '{clean_id}' not found.",
-        )
+    meta = require_owned_recording(recording_id, current_user["id"])
+    clean_id = meta["recording_id"]
 
     if meta.get("status") == "processing":
         raise HTTPException(

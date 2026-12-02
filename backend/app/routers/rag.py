@@ -1,15 +1,15 @@
 import logging
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
-from app.services.media_service import validate_recording_id
+from app.dependencies.auth import get_current_user, require_owned_recording
+from app.services.media_service import list_recordings_meta, validate_recording_id
 from app.services.qa_history_service import (
     clear_recording_qa_history,
     delete_qa_entry,
     get_qa_history,
-    recording_has_history_or_exists,
     save_qa_entry,
     validate_history_id,
 )
@@ -202,19 +202,36 @@ class ClearQAHistoryResponse(BaseModel):
     response_model=RAGQueryResponse,
     status_code=status.HTTP_200_OK,
     summary="Query recording transcripts via RAG",
-    description="Retrieves relevant transcript chunks and generates an evidence-grounded answer using Groq LLM.",
+    description="Retrieves relevant transcript chunks scoped to the authenticated user and generates an evidence-grounded answer.",
 )
-def ask_question(request: RAGQueryRequest) -> RAGQueryResponse:
+def ask_question(
+    request: RAGQueryRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> RAGQueryResponse:
     """
-    Processes a natural language query against indexed recording transcripts and
-    persists successful recording-scoped turns to SQLite Q&A history.
+    Processes a natural language query against the authenticated user's recording
+    transcripts and persists successful recording-scoped turns to SQLite Q&A history.
     """
+    allowed_recording_ids: Optional[List[str]] = None
+    scoped_recording_id = request.recording_id
+
+    if scoped_recording_id is not None:
+        meta = require_owned_recording(scoped_recording_id, current_user["id"])
+        scoped_recording_id = meta["recording_id"]
+    else:
+        user_recordings = list_recordings_meta(owner_user_id=current_user["id"])
+        allowed_recording_ids = [r["recording_id"] for r in user_recordings]
+
     try:
-        result = answer_query(
-            query=request.query,
-            recording_id=request.recording_id,
-            top_k=request.top_k,
-        )
+        answer_kwargs: Dict[str, Any] = {
+            "query": request.query,
+            "recording_id": scoped_recording_id,
+            "top_k": request.top_k,
+        }
+        if allowed_recording_ids is not None:
+            answer_kwargs["allowed_recording_ids"] = allowed_recording_ids
+
+        result = answer_query(**answer_kwargs)
     except (ValueError, TypeError) as val_err:
         logger.warning("RAG input validation failure: %s", val_err)
         raise HTTPException(
@@ -239,14 +256,15 @@ def ask_question(request: RAGQueryRequest) -> RAGQueryResponse:
     history_saved = False
     history_error: Optional[str] = None
 
-    if request.recording_id:
+    if scoped_recording_id:
         try:
             saved_entry = save_qa_entry(
-                recording_id=request.recording_id,
+                recording_id=scoped_recording_id,
                 question=result.get("query") or request.query,
                 answer=result["answer"],
                 evidence=result.get("sources") or [],
                 has_evidence=bool(result.get("has_evidence", True)),
+                owner_user_id=current_user["id"],
             )
             history_id = saved_entry["id"]
             created_at = saved_entry["created_at"]
@@ -254,7 +272,7 @@ def ask_question(request: RAGQueryRequest) -> RAGQueryResponse:
         except Exception as persist_err:
             logger.error(
                 "Failed to persist Q&A history for recording_id=%s: %s",
-                request.recording_id,
+                scoped_recording_id,
                 persist_err,
                 exc_info=True,
             )
@@ -275,25 +293,23 @@ def ask_question(request: RAGQueryRequest) -> RAGQueryResponse:
     response_model=QAHistoryListResponse,
     status_code=status.HTTP_200_OK,
     summary="Get Q&A history for a recording",
-    description="Returns persistent chronological Q&A history for a given recording_id.",
+    description="Returns persistent chronological Q&A history for an owned recording_id.",
 )
 def get_recording_qa_history_endpoint(
     recording_id: str,
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> QAHistoryListResponse:
-    try:
-        clean_id = validate_recording_id(recording_id)
-    except ValueError as err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+    meta = require_owned_recording(recording_id, current_user["id"])
+    clean_id = meta["recording_id"]
 
-    if not recording_has_history_or_exists(clean_id):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Recording '{clean_id}' not found.",
-        )
-
-    history = get_qa_history(clean_id, limit=limit, offset=offset)
+    history = get_qa_history(
+        clean_id,
+        limit=limit,
+        offset=offset,
+        owner_user_id=current_user["id"],
+    )
     return QAHistoryListResponse(**history)
 
 
@@ -302,21 +318,16 @@ def get_recording_qa_history_endpoint(
     response_model=ClearQAHistoryResponse,
     status_code=status.HTTP_200_OK,
     summary="Clear Q&A history for a recording",
-    description="Deletes all persisted Q&A turns for a recording without altering transcripts or vectors.",
+    description="Deletes all persisted Q&A turns for an owned recording without altering transcripts or vectors.",
 )
-def clear_recording_qa_history_endpoint(recording_id: str) -> ClearQAHistoryResponse:
-    try:
-        clean_id = validate_recording_id(recording_id)
-    except ValueError as err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+def clear_recording_qa_history_endpoint(
+    recording_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> ClearQAHistoryResponse:
+    meta = require_owned_recording(recording_id, current_user["id"])
+    clean_id = meta["recording_id"]
 
-    if not recording_has_history_or_exists(clean_id):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Recording '{clean_id}' not found.",
-        )
-
-    result = clear_recording_qa_history(clean_id)
+    result = clear_recording_qa_history(clean_id, owner_user_id=current_user["id"])
     return ClearQAHistoryResponse(**result)
 
 
@@ -325,17 +336,22 @@ def clear_recording_qa_history_endpoint(recording_id: str) -> ClearQAHistoryResp
     response_model=DeleteQAHistoryItemResponse,
     status_code=status.HTTP_200_OK,
     summary="Delete a single Q&A history item",
-    description="Deletes a single persisted Q&A turn by its history_id.",
+    description="Deletes a single persisted Q&A turn owned by the current user.",
 )
-def delete_qa_history_item_endpoint(history_id: str) -> DeleteQAHistoryItemResponse:
+def delete_qa_history_item_endpoint(
+    history_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> DeleteQAHistoryItemResponse:
     try:
         clean_id = validate_history_id(history_id)
     except ValueError as err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
 
     try:
-        result = delete_qa_entry(clean_id)
+        result = delete_qa_entry(clean_id, owner_user_id=current_user["id"])
     except KeyError as err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err))
+    except PermissionError as perm_err:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(perm_err))
 
     return DeleteQAHistoryItemResponse(**result)

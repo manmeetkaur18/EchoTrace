@@ -15,6 +15,7 @@ import chromadb
 from fastapi import status
 from fastapi.testclient import TestClient
 
+from app.dependencies.auth import get_current_user
 from app.main import app
 from app.services import media_service, registry_service, url_ingestion_service, url_providers
 from app.services.url_providers import (
@@ -269,9 +270,17 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
 
         registry_service.init_registry(self.db_path)
         media_service.init_recordings_table(self.db_path)
+        self.test_user = {
+            "id": "usr-url-test",
+            "name": "URL Tester",
+            "email": "url@example.com",
+            "created_at": 100.0,
+        }
+        app.dependency_overrides[get_current_user] = lambda: self.test_user
         self.client = TestClient(app)
 
     def tearDown(self):
+        app.dependency_overrides.clear()
         try:
             self.temp_dir.cleanup()
         except Exception:
@@ -310,11 +319,12 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             media_type="video",
             status="ready",
             source_url="https://example.com/lecture.mp4",
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
 
         with patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u):
-            with patch("app.api.media.find_recording_by_source_url", side_effect=lambda url, **kw: media_service.find_recording_by_source_url(url, db_path=self.db_path)):
+            with patch("app.api.media.find_recording_by_source_url", side_effect=lambda url, **kw: media_service.find_recording_by_source_url(url, **kw, db_path=self.db_path)):
                 resp = self.client.post("/media/url", json={"url": "https://example.com/lecture.mp4"})
 
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
@@ -332,10 +342,11 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             status="failed",
             error_message="Temporary timeout",
             source_url="https://example.com/flaky.mp4",
+            owner_user_id=self.test_user["id"],
             db_path=self.db_path,
         )
 
-        with patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
+        with patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
             with patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)):
                 with patch("app.api.media.run_url_ingestion_background") as mock_bg:
                     resp = self.client.post("/media/rec-retry-1/retry?async_process=true")
@@ -405,6 +416,16 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
                     duration_seconds=18.2,
                     media_type="video",
                 ),
+            )
+
+            media_service.upsert_recording_meta(
+                recording_id=rec_id,
+                original_filename="https://www.youtube.com/watch?v=demo1234567",
+                saved_filename=f"{rec_id}.mp4",
+                media_type="video",
+                status="processing",
+                owner_user_id=self.test_user["id"],
+                db_path=self.db_path,
             )
 
             from app.api.media import run_url_ingestion_background
