@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 import re
 import socket
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse, urljoin
 import uuid
 import xml.etree.ElementTree as ET
@@ -48,8 +48,17 @@ CONTENT_TYPE_MAP: Dict[str, str] = {
     "audio/mp4": ".m4a",
     "audio/x-m4a": ".m4a",
     "audio/aac": ".m4a",
+    "audio/ogg": ".ogg",
+    "application/ogg": ".ogg",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
     "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "audio/webm": ".webm",
 }
+
+DIRECT_URL_EXTENSIONS: Set[str] = SUPPORTED_EXTENSIONS | {".webm", ".ogg", ".flac", ".aac"}
+STREAM_MANIFEST_EXTENSIONS: Set[str] = {".m3u8", ".mpd"}
 
 # Regex patterns for platform source detection
 YOUTUBE_REGEX = re.compile(
@@ -229,9 +238,14 @@ def classify_source_url(url: str) -> str:
         return "ted"
 
     # Direct audio/video file extension
-    for ext in SUPPORTED_EXTENSIONS:
+    for ext in DIRECT_URL_EXTENSIONS:
         if path_lower.endswith(ext):
             return "direct_media"
+
+    # Public HLS / DASH stream manifests
+    for ext in STREAM_MANIFEST_EXTENSIONS:
+        if path_lower.endswith(ext):
+            return "hls_dash"
 
     # Common RSS feed extensions or query patterns
     if (
@@ -242,6 +256,12 @@ def classify_source_url(url: str) -> str:
         or path_lower.endswith("/podcast")
     ):
         return "podcast_rss"
+
+    from app.services.url_providers import YTDLP_KNOWN_HOSTS, _host_matches, _normalize_host
+
+    host = _normalize_host(parsed.hostname)
+    if _host_matches(host, YTDLP_KNOWN_HOSTS):
+        return "ytdlp_video"
 
     return "unsupported"
 
@@ -302,6 +322,18 @@ def detect_extension_from_magic_bytes(header_bytes: bytes) -> Optional[str]:
         if brand in (b"M4A ", b"m4a "):
             return ".m4a"
         return ".mp4"
+
+    # WebM / Matroska (EBML header: 0x1A 0x45 0xDF 0xA3)
+    if header_bytes[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+
+    # OGG container (OggS)
+    if header_bytes[:4] == b"OggS":
+        return ".ogg"
+
+    # FLAC lossless audio (fLaC)
+    if header_bytes[:4] == b"fLaC":
+        return ".flac"
 
     return None
 
@@ -406,7 +438,7 @@ def download_media_from_url(
 
                 if not detected_ext:
                     parsed_path = urlparse(current_url).path.lower()
-                    for ext in SUPPORTED_EXTENSIONS:
+                    for ext in DIRECT_URL_EXTENSIONS:
                         if parsed_path.endswith(ext):
                             detected_ext = ext
                             break
@@ -445,8 +477,8 @@ def download_media_from_url(
 
                 # Mandatory file signature (magic bytes) verification
                 magic_ext = detect_extension_from_magic_bytes(bytes(header_sample))
-                if not magic_ext or magic_ext not in SUPPORTED_EXTENSIONS:
-                    allowed_list = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+                if not magic_ext or magic_ext not in DIRECT_URL_EXTENSIONS:
+                    allowed_list = ", ".join(sorted(DIRECT_URL_EXTENSIONS))
                     raise ValueError(
                         f"Downloaded content signature is invalid, unrecognized, or untrusted. "
                         f"Allowed media formats are: {allowed_list} (received Content-Type: '{content_type}')."
@@ -684,37 +716,50 @@ def parse_podcast_rss(
 # ---------------------------------------------------------
 # 7. Unified URL Ingestion Orchestrator
 # ---------------------------------------------------------
+def inspect_url_source(
+    url: str,
+    requested_episode: Optional[str] = None,
+    resolver: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Safely inspects a submitted URL without downloading full media:
+    - Validates SSRF & protocol safety.
+    - Identifies platform and provider adapter.
+    - Fetches title, thumbnail, duration, media_type, and availability status.
+    """
+    from app.services.url_providers import URLSourceResolver
+
+    active_resolver = resolver or URLSourceResolver()
+    meta = active_resolver.inspect_url(url=url, requested_episode=requested_episode)
+    return meta.to_preview_dict()
+
+
 def ingest_from_url(
     url: str,
     recording_id: Optional[str] = None,
     authorized_transcript: Optional[Dict[str, Any]] = None,
     requested_episode: Optional[str] = None,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    resolver: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Main entry point for URL-based recording ingestion:
     1. Validates URL security (blocks private IPs, loops, SSRF).
-    2. Classifies URL into its source category (YouTube, TED, Podcast RSS, Direct Media).
-    3. Handles platform permissions and policies:
-       - YouTube: Only processed via authorized transcript; rejects unauthorized scraping/download.
-       - TED: Protected by licensing terms; only processed via authorized transcript.
-       - Podcast RSS: Extracts requested episode audio enclosure safely.
-       - Direct Media: Downloads audio/video file securely via streaming with magic byte validation.
-    4. Passes the local media file or authorized transcript to the common ingest_recording() pipeline.
+    2. If an authorized pre-existing transcript is provided, reuses it directly.
+    3. Otherwise resolves the appropriate provider via URLSourceResolver
+       (DirectMediaProvider, PodcastProvider, or YtDlpProvider):
+       - Direct MP4/WebM/audio URLs: streamed with SSRF & magic-byte checks, normalized if needed.
+       - Podcast RSS: parses feed and streams episode enclosure.
+       - YouTube / TED / compatible public video platforms / HLS & DASH streams:
+         extracted safely via yt-dlp when publicly permitted within size/duration limits.
+    4. Passes the normalized local media file or transcript into ingest_recording().
     5. Cleans up any downloaded files in data/uploads/ if downstream ingestion fails.
-    6. Returns a structured result containing source metadata, recording_id, and chunk count.
-
-    Args:
-        url (str): Source URL to ingest.
-        recording_id (Optional[str]): Optional custom recording ID.
-        authorized_transcript (Optional[Dict[str, Any]]): Pre-existing authorized transcript.
-        requested_episode (Optional[str]): Optional podcast episode title filter.
-
-    Returns:
-        Dict[str, Any]: Ingestion summary outcome.
-
-    Raises:
-        ValueError: If URL is invalid, source is unsupported/unauthorized, or pipeline fails.
     """
+    from app.services.url_providers import URLSourceResolver
+
+    if progress_callback:
+        progress_callback("validating_url")
+
     # 1. Validate URL security
     safe_url = validate_url_security(url)
     rec_id = recording_id.strip() if recording_id else str(uuid.uuid4())
@@ -724,135 +769,71 @@ def ingest_from_url(
     logger.info("Classified URL '%s' as category: %s", safe_url, category)
 
     # ---------------------------------------------------------
-    # Case A: YouTube URLs
+    # Fast Path: Authorized Pre-Existing Transcript Reuse
     # ---------------------------------------------------------
-    if category == "youtube":
-        match = YOUTUBE_REGEX.match(safe_url)
-        video_id = match.group(1) if match else "unknown"
+    if authorized_transcript is not None:
+        if progress_callback:
+            progress_callback("generating_embeddings")
 
-        if authorized_transcript is not None:
-            logger.info(
-                "Ingesting YouTube recording '%s' (video_id=%s) using provided authorized transcript...",
-                rec_id,
-                video_id,
-            )
-            result = ingest_recording(
-                recording_id=rec_id,
-                existing_transcript=authorized_transcript,
-            )
-            result["source_category"] = "youtube"
-            result["source_url"] = safe_url
-            result["video_id"] = video_id
-            return result
-        else:
-            raise ValueError(
-                f"Direct downloading or unauthorized scraping of YouTube video '{video_id}' is restricted. "
-                f"EchoTrace supports YouTube ingestion only through authorized timestamped transcripts. "
-                f"Please provide an authorized transcript to ingest this recording."
-            )
+        ingest_kwargs: Dict[str, Any] = {
+            "recording_id": rec_id,
+            "existing_transcript": authorized_transcript,
+        }
+        if progress_callback is not None:
+            ingest_kwargs["progress_callback"] = progress_callback
 
-    # ---------------------------------------------------------
-    # Case B: TED Talk URLs
-    # ---------------------------------------------------------
-    if category == "ted":
-        match = TED_REGEX.match(safe_url)
-        talk_slug = match.group(1) if match else "unknown"
+        result = ingest_recording(**ingest_kwargs)
+        result["source_category"] = category if category != "podcast_rss" else "podcast"
+        result["source_url"] = safe_url
 
-        if authorized_transcript is not None:
-            logger.info(
-                "Ingesting TED Talk recording '%s' (talk=%s) using authorized transcript...",
-                rec_id,
-                talk_slug,
-            )
-            result = ingest_recording(
-                recording_id=rec_id,
-                existing_transcript=authorized_transcript,
-            )
-            result["source_category"] = "ted"
-            result["source_url"] = safe_url
-            result["talk_slug"] = talk_slug
-            return result
-        else:
-            raise ValueError(
-                f"TED Talk content ('{talk_slug}') is protected by terms that restrict automated downloading "
-                f"and AI ingestion without written authorization. To index this talk, please provide an "
-                f"authorized transcript under appropriate licensing."
-            )
+        if category == "youtube":
+            match = YOUTUBE_REGEX.match(safe_url)
+            result["video_id"] = match.group(1) if match else "unknown"
+        elif category == "ted":
+            match = TED_REGEX.match(safe_url)
+            result["talk_slug"] = match.group(1) if match else "unknown"
+
+        return result
 
     # ---------------------------------------------------------
-    # Case C: Podcast RSS Feed URLs
+    # Provider Resolution & Media Retrieval
     # ---------------------------------------------------------
-    if category == "podcast_rss":
-        logger.info("Fetching podcast RSS feed from: %s", safe_url)
-        # Fetch RSS XML via secure streaming with manual redirect re-validation
-        feed_xml = fetch_podcast_rss_text(safe_url)
-
-        episode_meta = parse_podcast_rss(feed_xml, requested_episode=requested_episode)
-        logger.info(
-            "Selected episode '%s' with enclosure URL: %s",
-            episode_meta["title"],
-            episode_meta["enclosure_url"],
-        )
-
-        # Download the episode audio enclosure via streaming
-        downloaded_audio_path, _ = download_media_from_url(
-            url=episode_meta["enclosure_url"],
-            recording_id=rec_id,
-        )
-
-        # Pass downloaded audio to existing ingestion pipeline
-        try:
-            result = ingest_recording(
-                recording_id=rec_id,
-                media_path=downloaded_audio_path,
-                existing_transcript=authorized_transcript,
-            )
-            result["source_category"] = "podcast"
-            result["source_url"] = safe_url
-            result["episode_title"] = episode_meta["title"]
-            return result
-        except Exception:
-            # Clean up downloaded media file if pipeline processing fails
-            if downloaded_audio_path.exists():
-                try:
-                    downloaded_audio_path.unlink()
-                except Exception:
-                    pass
-            raise
-
-    # ---------------------------------------------------------
-    # Case D: Direct Media URLs (.mp3, .wav, .m4a, .mp4)
-    # ---------------------------------------------------------
-    if category == "direct_media":
-        logger.info("Downloading direct media from: %s", safe_url)
-        downloaded_media_path, _ = download_media_from_url(
-            url=safe_url,
-            recording_id=rec_id,
-        )
-
-        # Pass downloaded file to existing ingestion pipeline
-        try:
-            result = ingest_recording(
-                recording_id=rec_id,
-                media_path=downloaded_media_path,
-                existing_transcript=authorized_transcript,
-            )
-            result["source_category"] = "direct_media"
-            result["source_url"] = safe_url
-            return result
-        except Exception:
-            # Clean up downloaded media file if pipeline processing fails
-            if downloaded_media_path.exists():
-                try:
-                    downloaded_media_path.unlink()
-                except Exception:
-                    pass
-            raise
-
-    # ---------------------------------------------------------
-    # Case E: Unsupported Source
-    # ---------------------------------------------------------
-    raise ValueError(
-        f"URL '{safe_url}' is not a recognized direct media file (.mp4, .mp3, .wav, .m4a), "
-        f"podcast RSS feed, YouTube video, or TED Talk URL."
+    active_resolver = resolver or URLSourceResolver()
+    dl_outcome = active_resolver.resolve_and_download(
+        url=safe_url,
+        recording_id=rec_id,
+        requested_episode=requested_episode,
+        progress_callback=progress_callback,
     )
+
+    downloaded_path = dl_outcome.file_path
+    try:
+        ingest_kwargs = {
+            "recording_id": rec_id,
+            "media_path": downloaded_path,
+        }
+        if progress_callback is not None:
+            ingest_kwargs["progress_callback"] = progress_callback
+
+        result = ingest_recording(**ingest_kwargs)
+        source_cat = "podcast" if dl_outcome.metadata.provider == "podcast_rss" else dl_outcome.metadata.provider
+        if dl_outcome.metadata.platform in ("youtube", "ted", "vimeo", "hls_dash"):
+            source_cat = dl_outcome.metadata.platform
+
+        result["source_category"] = source_cat
+        result["source_url"] = safe_url
+        result["platform"] = dl_outcome.metadata.platform
+        result["media_type"] = dl_outcome.media_type
+        if dl_outcome.metadata.title:
+            result["title"] = dl_outcome.metadata.title
+        if dl_outcome.metadata.thumbnail_url:
+            result["thumbnail_url"] = dl_outcome.metadata.thumbnail_url
+        result.update(dl_outcome.extra)
+        return result
+    except Exception:
+        if downloaded_path.exists():
+            try:
+                downloaded_path.unlink()
+            except Exception:
+                pass
+        raise

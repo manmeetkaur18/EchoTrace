@@ -2,7 +2,7 @@ import logging
 import math
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from app.services.audio_service import (
     extract_audio_from_video,
@@ -124,6 +124,7 @@ def ingest_recording(
     recording_id: str,
     media_path: Optional[Union[str, Path]] = None,
     existing_transcript: Optional[Dict[str, Any]] = None,
+    progress_callback: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """
     Orchestrates the complete end-to-end ingestion pipeline for a recording:
@@ -224,6 +225,13 @@ def ingest_recording(
         existing_transcript is not None,
     )
 
+    def _report_stage(stage_name: str) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(stage_name)
+            except Exception as cb_exc:
+                logger.debug("Progress callback error for stage '%s': %s", stage_name, cb_exc)
+
     audio_path: Optional[Path] = None
     is_extracted_audio: bool = False
 
@@ -264,6 +272,7 @@ def ingest_recording(
 
             # Stage 1: Audio Extraction (Video) or Direct Audio Path
             if is_video:
+                _report_stage("extracting_audio")
                 logger.info(
                     "Stage 1/5: Extracting 16 kHz mono WAV audio from video '%s'...",
                     resolved_media_path.name,
@@ -285,6 +294,7 @@ def ingest_recording(
                 is_extracted_audio = False
 
             # Stage 2: Transcription — single-file or segmented based on audio size
+            _report_stage("transcribing")
             audio_size_bytes = audio_path.stat().st_size
 
             if audio_size_bytes <= MAX_AUDIO_SIZE_BYTES:
@@ -383,6 +393,7 @@ def ingest_recording(
         # ---------------------------------------------------------
         # Stage 4: Document Embedding Generation (Gemini)
         # ---------------------------------------------------------
+        _report_stage("generating_embeddings")
         logger.info(
             "Stage 4/5: Generating 768-dim Gemini embeddings for %d chunk(s)...",
             len(chunks),
@@ -401,6 +412,7 @@ def ingest_recording(
         # ---------------------------------------------------------
         # Stage 5: Persistent ChromaDB Storage
         # ---------------------------------------------------------
+        _report_stage("indexing")
         logger.info(
             "Stage 5/5: Persisting %d chunk(s) and vectors to ChromaDB for recording '%s'...",
             len(chunks),

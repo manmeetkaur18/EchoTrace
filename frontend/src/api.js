@@ -72,15 +72,43 @@ export async function uploadMediaFile(file) {
 }
 
 /**
- * Ingests media from a direct audio/video URL or podcast RSS feed.
+ * Inspects a URL on the backend to detect platform, title, thumbnail, duration, and support status.
  */
-export async function ingestMediaUrl(url, requestedEpisode = null) {
+export async function previewMediaUrl(url, requestedEpisode = null) {
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}/media/url/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, requested_episode: requestedEpisode }),
+    });
+  } catch (netErr) {
+    console.error('URL preview fetch failed:', netErr);
+    throw new Error('Connection failed while inspecting URL.');
+  }
+
+  if (!res.ok) {
+    let errDetail = 'Could not inspect URL';
+    try {
+      const errJson = await res.json();
+      errDetail = errJson.detail || errDetail;
+    } catch (_) {}
+    throw new Error(errDetail);
+  }
+
+  return await res.json();
+}
+
+/**
+ * Ingests media from a supported video URL, direct audio/video URL, or podcast RSS feed.
+ */
+export async function ingestMediaUrl(url, requestedEpisode = null, force = false) {
   let res;
   try {
     res = await fetch(`${API_BASE_URL}/media/url?async_process=true`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, requested_episode: requestedEpisode }),
+      body: JSON.stringify({ url, requested_episode: requestedEpisode, force }),
     });
   } catch (netErr) {
     console.error('URL ingest fetch failed:', netErr);
@@ -89,6 +117,32 @@ export async function ingestMediaUrl(url, requestedEpisode = null) {
 
   if (!res.ok) {
     let errDetail = 'Failed to ingest URL';
+    try {
+      const errJson = await res.json();
+      errDetail = errJson.detail || errDetail;
+    } catch (_) {}
+    throw new Error(errDetail);
+  }
+
+  return await res.json();
+}
+
+/**
+ * Retries a failed URL-based recording ingestion safely in place.
+ */
+export async function retryRecording(recordingId) {
+  let res;
+  try {
+    res = await fetch(`${API_BASE_URL}/media/${encodeURIComponent(recordingId)}/retry?async_process=true`, {
+      method: 'POST',
+    });
+  } catch (netErr) {
+    console.error('Retry fetch failed:', netErr);
+    throw new Error('Connection failed while retrying ingestion.');
+  }
+
+  if (!res.ok) {
+    let errDetail = 'Failed to retry ingestion';
     try {
       const errJson = await res.json();
       errDetail = errJson.detail || errDetail;
@@ -185,6 +239,77 @@ export async function askRAGQuestion(query, recordingId = null, topK = 5) {
 
   if (!res.ok) {
     let errDetail = 'Failed to generate answer';
+    try {
+      const errJson = await res.json();
+      errDetail = errJson.detail || errDetail;
+    } catch (_) {}
+    throw new Error(errDetail);
+  }
+
+  return await res.json();
+}
+
+/**
+ * Fetches persistent chronological Q&A history for a recording.
+ */
+export async function getRAGHistory(recordingId, limit = 100, offset = 0) {
+  let res;
+  try {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    res = await fetch(
+      `${API_BASE_URL}/api/rag/history/${encodeURIComponent(recordingId)}?${params.toString()}`
+    );
+  } catch (netErr) {
+    console.error('Failed to fetch RAG history:', netErr);
+    throw new Error('Could not load saved Q&A history. Please check that the backend is running.');
+  }
+
+  if (!res.ok) {
+    let errDetail = 'Failed to load Q&A history';
+    try {
+      const errJson = await res.json();
+      errDetail = errJson.detail || errDetail;
+    } catch (_) {}
+    throw new Error(errDetail);
+  }
+
+  return await res.json();
+}
+
+/**
+ * Deletes a single persisted Q&A history entry by ID.
+ */
+export async function deleteRAGHistoryItem(historyId) {
+  const res = await fetch(`${API_BASE_URL}/api/rag/history/${encodeURIComponent(historyId)}`, {
+    method: 'DELETE',
+  });
+
+  if (!res.ok) {
+    let errDetail = 'Failed to delete Q&A history entry';
+    try {
+      const errJson = await res.json();
+      errDetail = errJson.detail || errDetail;
+    } catch (_) {}
+    throw new Error(errDetail);
+  }
+
+  return await res.json();
+}
+
+/**
+ * Clears all persisted Q&A history for a recording without removing its transcript or vectors.
+ */
+export async function clearRecordingRAGHistory(recordingId) {
+  const res = await fetch(
+    `${API_BASE_URL}/api/rag/history/recording/${encodeURIComponent(recordingId)}`,
+    { method: 'DELETE' }
+  );
+
+  if (!res.ok) {
+    let errDetail = 'Failed to clear Q&A history';
     try {
       const errJson = await res.json();
       errDetail = errJson.detail || errDetail;

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Mic, Film, Clock, Trash2, Play, CheckCircle, Loader2, AlertCircle, Upload } from 'lucide-react';
+import { Mic, Film, Clock, Trash2, Play, CheckCircle, Loader2, AlertCircle, Upload, RefreshCw } from 'lucide-react';
 
 function formatDuration(seconds) {
   if (!seconds || seconds <= 0) return null;
@@ -31,26 +31,49 @@ const STATUS_CONFIG = {
   failed:     { label: 'Failed',     className: 'badge-failed',     Icon: AlertCircle},
 };
 
-export function StatusBadge({ status }) {
+export const STAGE_LABELS = {
+  validating_url: 'Validating URL…',
+  fetching_metadata: 'Fetching metadata…',
+  downloading_media: 'Downloading media…',
+  extracting_audio: 'Extracting audio…',
+  transcribing: 'Transcribing…',
+  generating_embeddings: 'Generating embeddings…',
+  indexing: 'Indexing chunks…',
+  ready: 'Ready',
+  failed: 'Failed',
+};
+
+export function StatusBadge({ status, processingStage }) {
   const cfg = STATUS_CONFIG[status] || { label: status, className: 'badge-default', Icon: null };
   const { Icon } = cfg;
+  const label = status === 'processing' && processingStage && STAGE_LABELS[processingStage]
+    ? STAGE_LABELS[processingStage]
+    : cfg.label;
   return (
     <span className={`badge ${cfg.className}`}>
       {Icon && <Icon size={10} strokeWidth={2.5} style={status === 'processing' ? { animation: 'spin 1s linear infinite' } : {}} />}
-      {cfg.label}
+      {label}
     </span>
   );
 }
 
-export default function RecordingCard({ recording, isActive, onSelect, onDelete }) {
+export default function RecordingCard({ recording, isActive, onSelect, onDelete, onRetry }) {
   const isVideo = recording.media_type === 'video';
   const dur = formatDuration(recording.duration_seconds);
   const date = formatDate(recording.created_at);
   const size = formatFileSize(recording.file_size);
+  const canRetry = recording.status === 'failed' && Boolean(
+    recording.source_url || (recording.original_filename && /^https?:\/\//i.test(recording.original_filename))
+  );
 
   const handleDelete = (e) => {
     e.stopPropagation();
     onDelete(recording.recording_id);
+  };
+
+  const handleRetry = (e) => {
+    e.stopPropagation();
+    onRetry?.(recording.recording_id);
   };
 
   return (
@@ -72,7 +95,7 @@ export default function RecordingCard({ recording, isActive, onSelect, onDelete 
         <div style={{ flex: 1, minWidth: 0 }}>
           <p className="recording-card-name">{recording.original_filename}</p>
         </div>
-        <StatusBadge status={recording.status} />
+        <StatusBadge status={recording.status} processingStage={recording.processing_stage} />
       </div>
 
       {recording.status === 'failed' && recording.error_message && (
@@ -102,6 +125,17 @@ export default function RecordingCard({ recording, isActive, onSelect, onDelete 
           >
             <Play size={12} />
             Open
+          </button>
+        )}
+        {canRetry && onRetry && (
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={handleRetry}
+            aria-label="Retry URL import"
+            style={{ gap: 'var(--space-1)' }}
+          >
+            <RefreshCw size={12} />
+            Retry
           </button>
         )}
         <button

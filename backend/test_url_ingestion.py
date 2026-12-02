@@ -591,14 +591,20 @@ class TestSecurityArchitectureAndTrustEnv(unittest.TestCase):
 
 
 class TestPlatformURLPolicies(unittest.TestCase):
-    """Verifies YouTube and TED policy enforcement and transcript reuse routing."""
+    """Verifies YouTube and TED provider routing, restriction handling, and transcript reuse."""
 
+    @patch("app.services.url_providers.YtDlpProvider.download")
     @patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u)
-    def test_youtube_without_transcript_rejected(self, mock_val_url):
-        """YouTube URLs without pre-existing authorized transcript are rejected."""
-        with self.assertRaises(ValueError) as ctx:
+    def test_youtube_access_restricted_rejected(self, mock_val_url, mock_ytdlp_download):
+        """Access-restricted YouTube URLs without authorized transcript raise AccessRestrictedError."""
+        from app.services.url_providers import AccessRestrictedError
+
+        mock_ytdlp_download.side_effect = AccessRestrictedError(
+            "Access to this youtube source is restricted (private, login-required, paywalled, or region-blocked)."
+        )
+        with self.assertRaises(AccessRestrictedError) as ctx:
             ingest_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-        self.assertIn("unauthorized scraping of YouTube video", str(ctx.exception))
+        self.assertIn("restricted", str(ctx.exception))
 
     @patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u)
     @patch("app.services.url_ingestion_service.ingest_recording")
@@ -626,13 +632,18 @@ class TestPlatformURLPolicies(unittest.TestCase):
         self.assertEqual(result["source_category"], "youtube")
         self.assertEqual(result["video_id"], "dQw4w9WgXcQ")
 
+    @patch("app.services.url_providers.YtDlpProvider.download")
     @patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u)
-    def test_ted_without_transcript_rejected(self, mock_val_url):
-        """TED Talk URLs without authorized transcript are rejected with licensing notice."""
-        with self.assertRaises(ValueError) as ctx:
+    def test_ted_access_restricted_rejected(self, mock_val_url, mock_ytdlp_download):
+        """Access-restricted TED Talk URLs without authorized transcript raise AccessRestrictedError."""
+        from app.services.url_providers import AccessRestrictedError
+
+        mock_ytdlp_download.side_effect = AccessRestrictedError(
+            "Access to this ted source is restricted (private, login-required, paywalled, or region-blocked)."
+        )
+        with self.assertRaises(AccessRestrictedError) as ctx:
             ingest_from_url("https://www.ted.com/talks/jane_goodall_what_makes_us_human")
-        self.assertIn("TED Talk content", str(ctx.exception))
-        self.assertIn("restrict automated downloading", str(ctx.exception))
+        self.assertIn("restricted", str(ctx.exception))
 
     @patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u)
     @patch("app.services.url_ingestion_service.ingest_recording")

@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from app.services.media_service import (
     ALLOWED_EXTENSIONS,
     delete_recording_data,
+    find_recording_by_source_url,
     get_media_file_path,
     get_recording_meta,
     get_recording_transcript_chunks,
@@ -59,6 +60,10 @@ class RecordingStatusResponse(BaseModel):
     duration_seconds: Optional[float] = None
     chunk_count: int = 0
     error_message: Optional[str] = None
+    processing_stage: Optional[str] = None
+    source_url: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    platform: Optional[str] = None
     created_at: Optional[float] = None
     updated_at: Optional[float] = None
 
@@ -84,11 +89,40 @@ class UrlIngestRequest(BaseModel):
     url: str
     recording_id: Optional[str] = None
     requested_episode: Optional[str] = None
+    force: bool = False
+
+
+class UrlPreviewRequest(BaseModel):
+    url: str
+    requested_episode: Optional[str] = None
+
+
+class UrlPreviewResponse(BaseModel):
+    url: str
+    supported: bool
+    availability: str
+    provider: str
+    platform: str
+    title: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    duration_seconds: Optional[float] = None
+    media_type: str = "video"
+    is_live: bool = False
+    reason: Optional[str] = None
 
 
 # ---------------------------------------------------------
 # Background Worker Function
 # ---------------------------------------------------------
+def _make_stage_updater(recording_id: str):
+    def _update_stage(stage_name: str) -> None:
+        upsert_recording_meta(
+            recording_id=recording_id,
+            processing_stage=stage_name,
+        )
+    return _update_stage
+
+
 def run_ingestion_background(recording_id: str, file_path: Union[str, Path]) -> None:
     """
     Executes the ingestion pipeline in a background thread without blocking the FastAPI event loop.
@@ -97,10 +131,15 @@ def run_ingestion_background(recording_id: str, file_path: Union[str, Path]) -> 
     path_obj = Path(file_path).resolve()
     try:
         logger.info("Executing background ingestion for recording '%s'...", recording_id)
-        outcome = ingest_recording(recording_id=recording_id, media_path=path_obj)
+        outcome = ingest_recording(
+            recording_id=recording_id,
+            media_path=path_obj,
+            progress_callback=_make_stage_updater(recording_id),
+        )
         upsert_recording_meta(
             recording_id=recording_id,
             status="ready",
+            processing_stage="ready",
             duration_seconds=outcome.get("duration_seconds"),
             chunk_count=outcome.get("chunk_count", 0),
         )
@@ -111,6 +150,7 @@ def run_ingestion_background(recording_id: str, file_path: Union[str, Path]) -> 
         upsert_recording_meta(
             recording_id=recording_id,
             status="failed",
+            processing_stage="failed",
             error_message=safe_msg,
         )
 
@@ -131,9 +171,10 @@ def run_url_ingestion_background(
             url=url,
             recording_id=recording_id,
             requested_episode=requested_episode,
+            progress_callback=_make_stage_updater(recording_id),
         )
 
-        # Phase 1, Issue 4: Determine media type accurately from downloaded media & pipeline outcome
+        # Determine media type accurately from downloaded media & pipeline outcome
         detected_media_type = outcome.get("media_type")
         final_file = get_media_file_path(recording_id)
         saved_fn = final_file.name if final_file else f"{recording_id}.media"
@@ -142,14 +183,19 @@ def run_url_ingestion_background(
         if not detected_media_type or detected_media_type not in ("video", "audio"):
             detected_media_type = "video" if saved_fn.lower().endswith(".mp4") else "audio"
 
+        resolved_title = outcome.get("title") or outcome.get("episode_title")
         upsert_recording_meta(
             recording_id=recording_id,
+            original_filename=resolved_title if resolved_title else None,
             saved_filename=saved_fn,
             media_type=detected_media_type,
             file_size=file_sz,
             status="ready",
+            processing_stage="ready",
             duration_seconds=outcome.get("duration_seconds"),
             chunk_count=outcome.get("chunk_count", 0),
+            thumbnail_url=outcome.get("thumbnail_url"),
+            platform=outcome.get("platform") or outcome.get("source_category"),
         )
         logger.info("URL ingestion succeeded for recording '%s' (media_type=%s).", recording_id, detected_media_type)
     except Exception as exc:
@@ -158,6 +204,7 @@ def run_url_ingestion_background(
         upsert_recording_meta(
             recording_id=recording_id,
             status="failed",
+            processing_stage="failed",
             error_message=safe_msg,
         )
 
@@ -217,6 +264,43 @@ async def upload_media(
 
 
 @router.post(
+    "/url/preview",
+    response_model=UrlPreviewResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Inspect a URL and retrieve source metadata preview",
+)
+async def preview_url_endpoint(payload: UrlPreviewRequest) -> UrlPreviewResponse:
+    """
+    Validates URL security and resolves source metadata (title, thumbnail, platform,
+    duration, and download availability) without downloading media.
+    """
+    from app.services.url_ingestion_service import inspect_url_source
+
+    clean_url = payload.url.strip()
+    if not clean_url:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="URL must not be empty.")
+
+    try:
+        preview = await run_in_threadpool(
+            inspect_url_source,
+            clean_url,
+            payload.requested_episode,
+        )
+        return UrlPreviewResponse(**preview)
+    except (ValueError, TypeError) as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_error_message(val_err) or "Invalid URL.",
+        )
+    except Exception as exc:
+        logger.warning("URL preview inspection failed for '%s': %s", clean_url, exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_error_message(exc) or "Could not inspect URL.",
+        )
+
+
+@router.post(
     "/url",
     status_code=status.HTTP_201_CREATED,
     summary="Ingest media or podcast from URL",
@@ -227,48 +311,159 @@ async def ingest_url_endpoint(
     async_process: bool = Query(True),
 ) -> Dict[str, Any]:
     """
-    Ingests media from a secure URL (podcast RSS or direct audio/video).
+    Ingests media from a secure URL (direct media, podcast RSS, or compatible video source).
     """
     import uuid
+    from app.services.url_ingestion_service import validate_url_security
 
     clean_url = payload.url.strip()
     if not clean_url:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="URL must not be empty.")
 
-    rec_id = payload.recording_id.strip() if payload.recording_id else str(uuid.uuid4())
+    try:
+        safe_url = await run_in_threadpool(validate_url_security, clean_url)
+    except (ValueError, TypeError) as sec_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_error_message(sec_err) or "Invalid or restricted URL.",
+        )
 
-    initial_media_type = "video" if clean_url.lower().endswith(".mp4") else "audio"
+    # Duplicate ingestion guard (unless force=True or retrying an explicit recording_id)
+    if not payload.force and not payload.recording_id:
+        existing = find_recording_by_source_url(safe_url, statuses=("processing", "ready"))
+        if existing:
+            return {
+                "success": True,
+                "recording_id": existing["recording_id"],
+                "message": "This URL is already imported or currently processing.",
+                "status": existing["status"],
+                "deduplicated": True,
+            }
+
+    if payload.recording_id:
+        try:
+            rec_id = validate_recording_id(payload.recording_id)
+        except ValueError as val_err:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+    else:
+        rec_id = str(uuid.uuid4())
+
+    initial_media_type = "video" if safe_url.lower().endswith((".mp4", ".webm")) else "audio"
     initial_saved_fn = f"{rec_id}.mp4" if initial_media_type == "video" else f"{rec_id}.media"
 
     upsert_recording_meta(
         recording_id=rec_id,
-        original_filename=clean_url,
+        original_filename=safe_url,
         saved_filename=initial_saved_fn,
         media_type=initial_media_type,
         file_size=0,
         status="processing",
+        processing_stage="validating_url",
+        source_url=safe_url,
+        clear_error=True,
     )
 
     if async_process:
         background_tasks.add_task(
             run_url_ingestion_background,
-            clean_url,
+            safe_url,
             rec_id,
             payload.requested_episode,
         )
     else:
         await run_in_threadpool(
             run_url_ingestion_background,
-            clean_url,
+            safe_url,
             rec_id,
             payload.requested_episode,
         )
 
+    meta = get_recording_meta(rec_id)
     return {
         "success": True,
         "recording_id": rec_id,
         "message": f"URL ingestion initiated for recording '{rec_id}'.",
+        "status": meta.get("status", "processing") if meta else "processing",
+        "deduplicated": False,
+    }
+
+
+@router.post(
+    "/{recording_id}/retry",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Retry a failed URL recording ingestion",
+)
+async def retry_recording_endpoint(
+    recording_id: str,
+    background_tasks: BackgroundTasks,
+    async_process: bool = Query(True),
+) -> Dict[str, Any]:
+    """
+    Safely retries a failed URL-based ingestion in place without creating duplicate records.
+    """
+    try:
+        clean_id = validate_recording_id(recording_id)
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+
+    meta = get_recording_meta(clean_id)
+    if not meta:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Recording '{clean_id}' not found.",
+        )
+
+    if meta.get("status") == "processing":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Recording '{clean_id}' is already processing.",
+        )
+    if meta.get("status") == "ready":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Recording '{clean_id}' is already ready.",
+        )
+
+    retry_url = meta.get("source_url")
+    if not retry_url:
+        orig = str(meta.get("original_filename") or "")
+        if orig.startswith(("http://", "https://")):
+            retry_url = orig
+
+    if not retry_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only failed URL imports can be retried automatically.",
+        )
+
+    upsert_recording_meta(
+        recording_id=clean_id,
+        status="processing",
+        processing_stage="validating_url",
+        source_url=retry_url,
+        clear_error=True,
+    )
+
+    if async_process:
+        background_tasks.add_task(
+            run_url_ingestion_background,
+            retry_url,
+            clean_id,
+            None,
+        )
+    else:
+        await run_in_threadpool(
+            run_url_ingestion_background,
+            retry_url,
+            clean_id,
+            None,
+        )
+
+    return {
+        "success": True,
+        "recording_id": clean_id,
         "status": "processing",
+        "message": f"Retry initiated for recording '{clean_id}'.",
     }
 
 

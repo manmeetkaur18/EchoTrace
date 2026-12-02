@@ -34,11 +34,19 @@ SYSTEM_PROMPT = (
     "4. Never invent, hallucinate, or alter timestamps, recording IDs, source IDs, or quotations.\n"
     "5. If the provided sources do NOT contain sufficient information to answer the question, you MUST set abstain=true, "
     "answer with an explanation of what is missing, and provide an empty used_source_indices list [].\n"
-    "6. If the evidence answers the question, formulate a concise, factual answer and list the 1-based integer indices "
-    "of the sources directly supporting your answer in used_source_indices.\n"
+    "6. If the evidence answers the question, formulate a clear, factual answer and list the 1-based integer indices "
+    "of the sources directly supporting your answer in used_source_indices.\n\n"
+    "FORMATTING INSTRUCTIONS FOR THE \"answer\" FIELD (Markdown):\n"
+    "- Choose the format that best matches the user's question (do NOT force every answer into a list).\n"
+    "- For normal factual or explanatory questions, write clear, well-spaced paragraphs.\n"
+    "- When the user asks for key points, takeaways, summaries in N points, lists, or step-by-step explanations:\n"
+    "  * Use proper Markdown numbered lists (`1. ...`, `2. ...`) or bullet lists (`- ...`) with each item on its own separate line.\n"
+    "  * NEVER combine multiple numbered points or bullets onto the same line.\n"
+    "- Leave a blank line between an introductory sentence or heading (`## Heading`) and the list or paragraph that follows.\n"
+    "- Use **bold** sparingly for key terms when helpful.\n\n"
     "7. Output MUST be a valid JSON object matching this schema:\n"
     "   {\n"
-    "       \"answer\": \"your direct factual answer string\",\n"
+    "       \"answer\": \"your formatted factual answer string\",\n"
     "       \"used_source_indices\": [1, 2],\n"
     "       \"abstain\": false\n"
     "   }\n"
@@ -140,6 +148,67 @@ def format_timestamp_range(start: float, end: float) -> str:
         )
 
     return f"{format_timestamp(val_start)}–{format_timestamp(val_end)}"
+
+
+def _unescape_escaped_newlines_in_prose(segment: str) -> str:
+    """
+    Safely converts double-escaped newline sequences ('\\r\\n', '\\n') into real
+    newline characters in ordinary Markdown prose without touching code spans or
+    unrelated backslash sequences like Windows file paths (e.g. C:\\new_folder).
+    """
+    # Normalize CRLF literal sequences before LF checks
+    s = re.sub(r"\\r\\n", r"\\n", segment)
+    # Consecutive escaped paragraph breaks (e.g. \n\n)
+    s = re.sub(r"(?:\\n){2,}", "\n\n", s)
+    # Escaped newline after sentence/clause punctuation (excluding Windows drive paths like C:\notes)
+    s = re.sub(r"(?<![A-Za-z]:)([:!?.;,\)\]\*\"'])\s*\\n(?![a-z_])", r"\1\n", s)
+    # Escaped newline immediately before Markdown block markers or capitalized line starts
+    s = re.sub(r"\\n(?=\s*(?:\d{1,2}\.\s|[-*+]\s|#{1,6}\s|>|\*\*|[A-Z]))", "\n", s)
+    return s
+
+
+def format_rag_answer(text: str) -> str:
+    """
+    Normalizes Markdown formatting in generated RAG answers:
+    - Safely converts literal double-escaped '\\n' breaks in Markdown prose/lists.
+    - Splits inline numbered lists ('1. First. 2. Second.') or inline bullets onto separate lines.
+    - Preserves fenced code blocks, inline code spans, and normal decimal prose untouched.
+    """
+    if not text:
+        return text
+
+    # Split preserving fenced code blocks (```...```) and inline code (`...`)
+    parts = re.split(r"(```[\s\S]*?```|`[^`\n]+`)", text)
+    formatted_parts: List[str] = []
+
+    for part in parts:
+        if part.startswith("`"):
+            formatted_parts.append(part)
+            continue
+
+        unescaped_part = _unescape_escaped_newlines_in_prose(part)
+        lines: List[str] = []
+        for line in unescaped_part.split("\n"):
+            # Normalize inline numbered list when sequential markers appear on one line
+            has_inline_num_seq = bool(re.search(r"(?:^|[:.!?]\s+|\s)1\.\s+\S+.*?\s+2\.\s+\S+", line))
+            if has_inline_num_seq:
+                # Separate intro sentence ending in ':' or '.' before '1. '
+                line = re.sub(r"([:?!.])\s+(1\.\s+)", r"\1\n\n\2", line, count=1)
+                # Put subsequent sequential list markers (2., 3., ...) on their own line
+                line = re.sub(r"([.!?\"')\]\*])\s+(\d{1,2}\.\s+(?=[A-Z0-9*`\"'(]))", r"\1\n\2", line)
+
+            # Normalize inline hyphen bullets when multiple ' - Item' appear after punctuation
+            if re.search(r"[:.!?]\s+-\s+\S+.*?\s+-\s+\S+", line):
+                line = re.sub(r"([:?!.])\s+(-\s+)", r"\1\n\n\2", line, count=1)
+                line = re.sub(r"([.!?\"')\]\*])\s+(-\s+(?=[A-Z0-9*`\"'(]))", r"\1\n\2", line)
+
+            lines.append(line)
+
+        formatted_parts.append("\n".join(lines))
+
+    cleaned = "".join(formatted_parts)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _format_context_for_prompt(chunks: List[Dict[str, Any]]) -> str:
@@ -391,7 +460,7 @@ def answer_query(
             "has_evidence": False,
             "sources": [],
         }
-    clean_answer = model_answer.strip()
+    clean_answer = format_rag_answer(model_answer.strip())
 
     # Strictly validate used_source_indices
     raw_source_indices = response_data.get("used_source_indices")

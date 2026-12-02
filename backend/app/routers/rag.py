@@ -1,9 +1,18 @@
 import logging
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
+from app.services.media_service import validate_recording_id
+from app.services.qa_history_service import (
+    clear_recording_qa_history,
+    delete_qa_entry,
+    get_qa_history,
+    recording_has_history_or_exists,
+    save_qa_entry,
+    validate_history_id,
+)
 from app.services.rag_service import answer_query
 
 # Configure module logger for server-side diagnostics
@@ -128,6 +137,61 @@ class RAGQueryResponse(BaseModel):
         default_factory=list,
         description="List of verified transcript source chunks supporting the generated answer.",
     )
+    history_id: Optional[str] = Field(
+        default=None,
+        description="Persisted Q&A history entry ID when scoped to a recording.",
+    )
+    created_at: Optional[float] = Field(
+        default=None,
+        description="Unix timestamp when the Q&A entry was persisted.",
+    )
+    history_saved: bool = Field(
+        default=False,
+        description="True if the Q&A turn was persisted to SQLite history.",
+    )
+    history_error: Optional[str] = Field(
+        default=None,
+        description="Non-fatal warning if answer generation succeeded but history persistence failed.",
+    )
+
+
+class QAHistoryEntry(BaseModel):
+    """Schema for a single persisted Q&A turn."""
+
+    id: str
+    recording_id: str
+    question: str
+    answer: str
+    evidence: List[RAGSourceItem] = Field(default_factory=list)
+    has_evidence: bool = True
+    created_at: float
+    updated_at: float
+
+
+class QAHistoryListResponse(BaseModel):
+    """Paginated chronological Q&A history for a recording."""
+
+    recording_id: str
+    items: List[QAHistoryEntry] = Field(default_factory=list)
+    total: int
+    limit: int
+    offset: int
+
+
+class DeleteQAHistoryItemResponse(BaseModel):
+    """Confirmation payload after deleting a single Q&A entry."""
+
+    deleted: bool
+    id: str
+    recording_id: str
+
+
+class ClearQAHistoryResponse(BaseModel):
+    """Confirmation payload after clearing Q&A history for a recording."""
+
+    cleared: bool
+    recording_id: str
+    deleted_count: int
 
 
 # ---------------------------------------------------------
@@ -142,18 +206,8 @@ class RAGQueryResponse(BaseModel):
 )
 def ask_question(request: RAGQueryRequest) -> RAGQueryResponse:
     """
-    Processes a natural language query against indexed recording transcripts.
-
-    Args:
-        request (RAGQueryRequest): Validated query payload containing query,
-            optional recording_id, and optional top_k.
-
-    Returns:
-        RAGQueryResponse: Grounded answer, evidence flag, and cited sources.
-
-    Raises:
-        HTTPException(422): If input parameters fail semantic validation.
-        HTTPException(500): If an unexpected internal error or API failure occurs.
+    Processes a natural language query against indexed recording transcripts and
+    persists successful recording-scoped turns to SQLite Q&A history.
     """
     try:
         result = answer_query(
@@ -161,7 +215,6 @@ def ask_question(request: RAGQueryRequest) -> RAGQueryResponse:
             recording_id=request.recording_id,
             top_k=request.top_k,
         )
-        return RAGQueryResponse(**result)
     except (ValueError, TypeError) as val_err:
         logger.warning("RAG input validation failure: %s", val_err)
         raise HTTPException(
@@ -180,3 +233,109 @@ def ask_question(request: RAGQueryRequest) -> RAGQueryResponse:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred while processing the RAG query. Please try again later.",
         )
+
+    history_id: Optional[str] = None
+    created_at: Optional[float] = None
+    history_saved = False
+    history_error: Optional[str] = None
+
+    if request.recording_id:
+        try:
+            saved_entry = save_qa_entry(
+                recording_id=request.recording_id,
+                question=result.get("query") or request.query,
+                answer=result["answer"],
+                evidence=result.get("sources") or [],
+                has_evidence=bool(result.get("has_evidence", True)),
+            )
+            history_id = saved_entry["id"]
+            created_at = saved_entry["created_at"]
+            history_saved = True
+        except Exception as persist_err:
+            logger.error(
+                "Failed to persist Q&A history for recording_id=%s: %s",
+                request.recording_id,
+                persist_err,
+                exc_info=True,
+            )
+            history_saved = False
+            history_error = "Answer generated, but failed to save to persistent Q&A history."
+
+    return RAGQueryResponse(
+        **result,
+        history_id=history_id,
+        created_at=created_at,
+        history_saved=history_saved,
+        history_error=history_error,
+    )
+
+
+@router.get(
+    "/history/{recording_id}",
+    response_model=QAHistoryListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get Q&A history for a recording",
+    description="Returns persistent chronological Q&A history for a given recording_id.",
+)
+def get_recording_qa_history_endpoint(
+    recording_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> QAHistoryListResponse:
+    try:
+        clean_id = validate_recording_id(recording_id)
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+
+    if not recording_has_history_or_exists(clean_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Recording '{clean_id}' not found.",
+        )
+
+    history = get_qa_history(clean_id, limit=limit, offset=offset)
+    return QAHistoryListResponse(**history)
+
+
+@router.delete(
+    "/history/recording/{recording_id}",
+    response_model=ClearQAHistoryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Clear Q&A history for a recording",
+    description="Deletes all persisted Q&A turns for a recording without altering transcripts or vectors.",
+)
+def clear_recording_qa_history_endpoint(recording_id: str) -> ClearQAHistoryResponse:
+    try:
+        clean_id = validate_recording_id(recording_id)
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+
+    if not recording_has_history_or_exists(clean_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Recording '{clean_id}' not found.",
+        )
+
+    result = clear_recording_qa_history(clean_id)
+    return ClearQAHistoryResponse(**result)
+
+
+@router.delete(
+    "/history/{history_id}",
+    response_model=DeleteQAHistoryItemResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Delete a single Q&A history item",
+    description="Deletes a single persisted Q&A turn by its history_id.",
+)
+def delete_qa_history_item_endpoint(history_id: str) -> DeleteQAHistoryItemResponse:
+    try:
+        clean_id = validate_history_id(history_id)
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+
+    try:
+        result = delete_qa_entry(clean_id)
+    except KeyError as err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err))
+
+    return DeleteQAHistoryItemResponse(**result)

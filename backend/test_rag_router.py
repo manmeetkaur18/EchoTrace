@@ -172,10 +172,12 @@ class TestRAGRouterSuccess(BaseRAGRouterTestCase):
             top_k=5,
         )
 
+    @patch("app.routers.rag.save_qa_entry")
     @patch("app.routers.rag.answer_query")
-    def test_custom_parameters_passed_to_answer_query(self, mock_answer):
+    def test_custom_parameters_passed_to_answer_query(self, mock_answer, mock_save):
         """Verifies custom recording_id and top_k are passed correctly to answer_query."""
         mock_answer.return_value = MOCK_EVIDENCE_RESPONSE
+        mock_save.return_value = {"id": "qa-test-1", "created_at": 1700000000.0}
 
         response = self.client.post(
             ENDPOINT,
@@ -192,6 +194,7 @@ class TestRAGRouterSuccess(BaseRAGRouterTestCase):
             recording_id="rec-5aa51179-2c02-4def-ab08-015caf455998",
             top_k=3,
         )
+        mock_save.assert_called_once()
 
     @patch("app.routers.rag.answer_query")
     def test_no_evidence_response_returns_200_and_empty_sources(self, mock_answer):
@@ -354,6 +357,100 @@ class TestRAGServiceResilience(unittest.TestCase):
         self.assertTrue(res["has_evidence"])
         self.assertEqual(res["answer"], "The launch is on Tuesday.")
         self.assertEqual(mock_groq.return_value.chat.completions.create.call_count, 2)
+
+    def test_format_rag_answer_normalizes_inline_lists(self):
+        """Inline numbered/bulleted lists are split onto separate Markdown lines while preserving prose and code."""
+        from app.services.rag_service import format_rag_answer
+
+        inline_nums = "1. First key point. 2. Second key point. 3. Third key point. 4. Fourth key point."
+        self.assertEqual(
+            format_rag_answer(inline_nums),
+            "1. First key point.\n2. Second key point.\n3. Third key point.\n4. Fourth key point.",
+        )
+
+        intro_plus_nums = "Key takeaways: 1. Keep expectations low. 2. Demand more from yourself."
+        self.assertEqual(
+            format_rag_answer(intro_plus_nums),
+            "Key takeaways:\n\n1. Keep expectations low.\n2. Demand more from yourself.",
+        )
+
+        # Normal prose with numbers is left untouched
+        prose = "In version 2.0, retention improved by 15%."
+        self.assertEqual(format_rag_answer(prose), prose)
+
+        # Fenced code blocks are preserved untouched
+        code_ans = "Steps:\n\n```python\n# 1. Init. 2. Run.\nx = 1\n```"
+        self.assertEqual(format_rag_answer(code_ans), code_ans)
+
+    def test_format_rag_answer_handles_actual_and_literal_newlines_and_prose(self):
+        """
+        Tests all three cases:
+        1. Actual newline characters between numbered list items.
+        2. Literal '\\n' sequences between numbered list items.
+        3. Normal paragraph text containing no line breaks.
+        Also ensures code spans and Windows-style path tokens are not blindly replaced.
+        """
+        from app.services.rag_service import format_rag_answer
+
+        # Case 1: Actual newline characters
+        actual = "Here are the key takeaways:\n\n1. First point.\n2. Second point.\n3. Third point."
+        self.assertEqual(format_rag_answer(actual), actual)
+
+        # Case 2: Literal escaped \n sequences (from double-escaped LLM JSON)
+        literal = r"Here are the key takeaways:\n\n1. First point.\n2. Second point.\n3. Third point."
+        self.assertEqual(
+            format_rag_answer(literal),
+            "Here are the key takeaways:\n\n1. First point.\n2. Second point.\n3. Third point.",
+        )
+        # Idempotence check (no double-unescaping)
+        self.assertEqual(format_rag_answer(format_rag_answer(literal)), actual)
+
+        # Case 3: Normal paragraph text without line breaks
+        paragraph = "The speaker explains why clear communication prevents bottlenecks across teams."
+        self.assertEqual(format_rag_answer(paragraph), paragraph)
+
+        # Guard: inline code and non-newline backslash paths are preserved
+        with_code_and_path = r"Use `\n` to split lines and check C:\notes for details."
+        self.assertEqual(format_rag_answer(with_code_and_path), with_code_and_path)
+
+    @patch("app.services.rag_service.get_groq_client")
+    @patch("app.services.rag_service.search_transcript_chunks")
+    def test_rag_endpoint_normalizes_literal_newlines_and_preserves_evidence(self, mock_search, mock_groq):
+        """End-to-end /api/rag/ask unescapes literal \\n in answer while keeping exact source timestamps."""
+        mock_search.return_value = [
+            {
+                "chunk_id": "rec-fmt_000000",
+                "recording_id": "rec-fmt",
+                "chunk_index": 0,
+                "start": 12.5,
+                "end": 42.0,
+                "text": "First point discussed. Second point discussed.",
+                "distance": 0.18,
+            }
+        ]
+        # LLM returns literal \\n\\n inside JSON string
+        double_escaped_answer = r"Here are the key takeaways:\n\n1. First point.\n2. Second point."
+        mock_choice = unittest.mock.MagicMock()
+        mock_choice.message.content = (
+            '{"answer": "' + double_escaped_answer.replace("\\", "\\\\") + '", '
+            '"used_source_indices": [1], "abstain": false}'
+        )
+        mock_groq.return_value.chat.completions.create.return_value.choices = [mock_choice]
+
+        client = TestClient(app)
+        resp = client.post(ENDPOINT, json={"query": "What are the key points?", "recording_id": "rec-fmt"})
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = resp.json()
+
+        self.assertEqual(
+            data["answer"],
+            "Here are the key takeaways:\n\n1. First point.\n2. Second point.",
+        )
+        self.assertTrue(data["has_evidence"])
+        self.assertEqual(len(data["sources"]), 1)
+        self.assertEqual(data["sources"][0]["start"], 12.5)
+        self.assertEqual(data["sources"][0]["end"], 42.0)
+        self.assertEqual(data["sources"][0]["timestamp_range"], "00:12–00:42")
 
 
 # =====================================================================

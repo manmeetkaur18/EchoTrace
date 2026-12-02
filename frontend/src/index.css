@@ -1043,6 +1043,102 @@ textarea.input { resize: vertical; min-height: 80px; }
   line-height: var(--leading-relaxed);
 }
 
+/* ── Markdown Answer Formatting ─────────────────────────────── */
+.markdown-body {
+  font-size: var(--text-sm);
+  color: var(--color-text-primary);
+  line-height: var(--leading-relaxed);
+  word-wrap: break-word;
+}
+
+.markdown-body > *:first-child { margin-top: 0; }
+.markdown-body > *:last-child  { margin-bottom: 0; }
+
+.markdown-body p {
+  margin: 0 0 var(--space-3) 0;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  color: var(--color-text-primary);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  margin: var(--space-4) 0 var(--space-2) 0;
+}
+
+.markdown-body h1 { font-size: var(--text-lg); }
+.markdown-body h2 { font-size: var(--text-md); }
+.markdown-body h3,
+.markdown-body h4 { font-size: var(--text-base); }
+
+.markdown-body ol,
+.markdown-body ul {
+  margin: var(--space-2) 0 var(--space-3) 0;
+  padding-left: 1.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.markdown-body ol { list-style-type: decimal; }
+.markdown-body ul { list-style-type: disc; }
+
+.markdown-body li {
+  color: var(--color-text-primary);
+  line-height: var(--leading-relaxed);
+  padding-left: 2px;
+}
+
+.markdown-body li > p {
+  margin: 0;
+}
+
+.markdown-body strong {
+  font-weight: var(--weight-semibold);
+  color: #fff;
+}
+
+.markdown-body code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--color-bg-overlay);
+  border: 1px solid var(--color-border-subtle);
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  color: var(--color-accent-fg);
+}
+
+.markdown-body pre {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
+  overflow-x: auto;
+  margin: var(--space-3) 0;
+}
+
+.markdown-body pre code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: var(--text-xs);
+  color: var(--color-text-primary);
+}
+
+.markdown-body blockquote {
+  border-left: 2px solid var(--color-accent-border);
+  padding-left: var(--space-3);
+  color: var(--color-text-secondary);
+  margin: var(--space-3) 0;
+}
+
+.markdown-body a {
+  color: var(--color-accent-fg);
+  text-decoration: underline;
+}
+
 .evidence-list {
   display: flex;
   flex-direction: column;

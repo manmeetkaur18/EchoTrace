@@ -9,12 +9,13 @@ import {
   AlertTriangle,
   Loader2,
   FileAudio,
-  Film
+  Film,
+  RefreshCw
 } from 'lucide-react';
 import MediaPlayer from '../components/MediaPlayer';
 import TranscriptViewer from '../components/TranscriptViewer';
 import AIChatPanel from '../components/AIChatPanel';
-import { StatusBadge } from '../components/RecordingCard';
+import { StatusBadge, STAGE_LABELS } from '../components/RecordingCard';
 import { getRecordingStatus, getRecordingTranscript } from '../api';
 
 function formatDuration(seconds) {
@@ -37,6 +38,7 @@ function formatDate(val) {
 export default function RecordingWorkspacePage({
   recordings,
   onDeleteRecording,
+  onRetryRecording,
   onUpdateRecording
 }) {
   const { id } = useParams();
@@ -177,7 +179,7 @@ export default function RecordingWorkspacePage({
           <div style={{ minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
               <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>Workspace /</span>
-              <StatusBadge status={currentRecording.status} />
+              <StatusBadge status={currentRecording.status} processingStage={currentRecording.processing_stage} />
             </div>
             <h2 className="truncate" style={{ fontSize: 'var(--text-lg)', fontWeight: 'var(--weight-semibold)', color: 'var(--color-text-primary)' }}>
               {currentRecording.original_filename}
@@ -219,9 +221,11 @@ export default function RecordingWorkspacePage({
         <div className="alert alert-warning animate-fade-up">
           <Loader2 size={16} style={{ animation: 'spin 1s linear infinite', flexShrink: 0, marginTop: 2 }} />
           <div className="alert-body">
-            <p className="alert-title">Processing Ingestion Pipeline</p>
+            <p className="alert-title">
+              {STAGE_LABELS[currentRecording.processing_stage] || 'Processing Ingestion Pipeline'}
+            </p>
             <p className="alert-message">
-              Whisper is transcribing the audio tracks with timestamps, generating Gemini embeddings, and indexing vector chunks into ChromaDB. Media playback and Q&A will activate automatically once finished.
+              Retrieving media, extracting audio, transcribing with timestamps, and indexing vector chunks in ChromaDB. Playback and Q&A will activate automatically once complete.
             </p>
           </div>
         </div>
@@ -229,7 +233,7 @@ export default function RecordingWorkspacePage({
 
       {/* Failure Banner */}
       {currentRecording.status === 'failed' && (
-        <div className="alert alert-danger animate-fade-up" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div className="alert alert-danger animate-fade-up" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
             <AlertTriangle size={18} style={{ flexShrink: 0 }} />
             <div className="alert-body">
@@ -237,12 +241,22 @@ export default function RecordingWorkspacePage({
               <p className="alert-message">{currentRecording.error_message || 'An error occurred during ingestion.'}</p>
             </div>
           </div>
-          <button
-            className="btn btn-danger btn-sm"
-            onClick={() => onDeleteRecording(currentRecording.recording_id)}
-          >
-            Delete Recording
-          </button>
+          <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+            {(currentRecording.source_url || /^https?:\/\//i.test(currentRecording.original_filename || '')) && onRetryRecording && (
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => onRetryRecording(currentRecording.recording_id)}
+              >
+                <RefreshCw size={12} /> Retry Import
+              </button>
+            )}
+            <button
+              className="btn btn-danger btn-sm"
+              onClick={() => onDeleteRecording(currentRecording.recording_id)}
+            >
+              Delete Recording
+            </button>
+          </div>
         </div>
       )}
 

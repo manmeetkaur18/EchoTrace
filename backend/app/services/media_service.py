@@ -3,7 +3,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from fastapi import HTTPException, UploadFile, status
 
 # Configure module logger for server-side error diagnostics
@@ -70,9 +70,23 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
     if "restricted" in raw_lower and ("ip address" in raw_lower or "private" in raw_lower or "internal" in raw_lower or "ssrf" in raw_lower):
         return "The provided URL resolves to a restricted or private network address and cannot be accessed."
 
-    # 4. File size limits
+    # 4. File size & duration limits / live streams / timeouts
     if "exceed" in raw_lower and ("size" in raw_lower or "limit" in raw_lower or "mb" in raw_lower or "bytes" in raw_lower):
         return "The media file exceeds the maximum allowed file size limit."
+    if "maximum duration" in raw_lower or ("duration" in raw_lower and "exceeds" in raw_lower):
+        return "The media duration exceeds the maximum allowed processing limit."
+    if "live stream" in raw_lower or "livestream" in raw_lower:
+        return "Live streams are not supported for URL ingestion."
+    if "timed out" in raw_lower or "timeout" in raw_lower:
+        return "The download or processing operation timed out. Please try again."
+
+    # 4b. DRM / Auth / Access restrictions
+    if "drm" in raw_lower or "encrypted" in raw_lower:
+        return "This media is DRM-protected and cannot be downloaded."
+    if any(term in raw_lower for term in ("private video", "sign in", "login required", "paywall", "members-only", "authentication required", "age-restricted", "geo-restricted", "unavailable in your country")):
+        return "Access to this media is restricted (private, login-required, paywalled, or region-blocked)."
+    if "temporarily unavailable" in raw_lower or "rate limit" in raw_lower or "429" in raw_lower:
+        return "The remote source is temporarily unavailable or rate-limited. Please try again later."
 
     # 5. Empty media
     if "empty (0 bytes)" in raw_lower or "is empty" in raw_lower or "empty file" in raw_lower:
@@ -176,11 +190,26 @@ def init_recordings_table(db_path: Optional[Union[str, Path]] = None) -> None:
                     duration_seconds REAL,
                     chunk_count INTEGER DEFAULT 0,
                     error_message TEXT,
+                    processing_stage TEXT,
+                    source_url TEXT,
+                    thumbnail_url TEXT,
+                    platform TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
                 """
             )
+            # Idempotently migrate existing tables missing new metadata columns
+            col_cursor = conn.execute("PRAGMA table_info(recordings_meta);")
+            existing_cols = {row["name"] for row in col_cursor.fetchall()}
+            for col_name, col_type in (
+                ("processing_stage", "TEXT"),
+                ("source_url", "TEXT"),
+                ("thumbnail_url", "TEXT"),
+                ("platform", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE recordings_meta ADD COLUMN {col_name} {col_type};")
             conn.execute("COMMIT;")
         except Exception:
             conn.execute("ROLLBACK;")
@@ -197,6 +226,11 @@ def upsert_recording_meta(
     duration_seconds: Optional[float] = None,
     chunk_count: Optional[int] = None,
     error_message: Optional[str] = None,
+    processing_stage: Optional[str] = None,
+    source_url: Optional[str] = None,
+    thumbnail_url: Optional[str] = None,
+    platform: Optional[str] = None,
+    clear_error: bool = False,
     db_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """
@@ -230,8 +264,9 @@ def upsert_recording_meta(
                     INSERT INTO recordings_meta (
                         recording_id, original_filename, saved_filename, media_type,
                         file_size, status, duration_seconds, chunk_count, error_message,
+                        processing_stage, source_url, thumbnail_url, platform,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         clean_id,
@@ -243,6 +278,10 @@ def upsert_recording_meta(
                         duration_seconds,
                         chunk_count or 0,
                         clean_err,
+                        processing_stage,
+                        source_url,
+                        thumbnail_url,
+                        platform,
                         now,
                         now,
                     ),
@@ -272,9 +311,23 @@ def upsert_recording_meta(
                 if chunk_count is not None:
                     updates.append("chunk_count = ?")
                     params.append(chunk_count)
-                if error_message is not None:
+                if clear_error:
+                    updates.append("error_message = NULL")
+                elif error_message is not None:
                     updates.append("error_message = ?")
                     params.append(clean_err)
+                if processing_stage is not None:
+                    updates.append("processing_stage = ?")
+                    params.append(processing_stage)
+                if source_url is not None:
+                    updates.append("source_url = ?")
+                    params.append(source_url)
+                if thumbnail_url is not None:
+                    updates.append("thumbnail_url = ?")
+                    params.append(thumbnail_url)
+                if platform is not None:
+                    updates.append("platform = ?")
+                    params.append(platform)
 
                 params.append(clean_id)
                 conn.execute(
@@ -289,6 +342,33 @@ def upsert_recording_meta(
 
     meta = get_recording_meta(clean_id, db_path=db_path)
     return meta or {}
+
+
+def find_recording_by_source_url(
+    source_url: str,
+    statuses: Tuple[str, ...] = ("processing", "ready"),
+    db_path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Finds an existing recording matching the given source_url in one of the target statuses,
+    preventing duplicate concurrent or redundant URL downloads.
+    """
+    from app.services.registry_service import get_db_connection
+
+    clean_url = (source_url or "").strip()
+    if not clean_url:
+        return None
+
+    init_recordings_table(db_path)
+    placeholders = ", ".join("?" for _ in statuses)
+    with get_db_connection(db_path) as conn:
+        cursor = conn.execute(
+            f"SELECT * FROM recordings_meta WHERE source_url = ? AND status IN ({placeholders}) "
+            f"ORDER BY created_at DESC LIMIT 1;",
+            (clean_url, *statuses),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row is not None else None
 
 
 def get_recording_meta(
@@ -481,6 +561,8 @@ def delete_recording_data(
                     conn.execute("DELETE FROM recording_versions WHERE recording_id = ?;", (clean_id,))
                 if "ingestion_versions" in existing_tables:
                     conn.execute("DELETE FROM ingestion_versions WHERE recording_id = ?;", (clean_id,))
+                if "qa_history" in existing_tables:
+                    conn.execute("DELETE FROM qa_history WHERE recording_id = ?;", (clean_id,))
                 conn.execute("COMMIT;")
                 logger.info("Deleted SQLite records for recording '%s'.", clean_id)
             except Exception as db_err:

@@ -13,7 +13,8 @@ import { ToastProvider, useToast } from './contexts/ToastContext';
 import {
   checkBackendHealth,
   listRecordings,
-  deleteRecording
+  deleteRecording,
+  retryRecording
 } from './api';
 import { Upload } from 'lucide-react';
 
@@ -93,6 +94,16 @@ function AppContent() {
     setRecordings(prev => prev.map(r => r.recording_id === updated.recording_id ? updated : r));
   };
 
+  const handleRetryRecording = async (recordingId) => {
+    try {
+      await retryRecording(recordingId);
+      addToast('Retrying URL ingestion…', 'info');
+      await refreshRecordings();
+    } catch (err) {
+      addToast(err.message || 'Failed to retry recording', 'error');
+    }
+  };
+
   // Compute header title based on location
   const getHeaderTitle = () => {
     const path = location.pathname;
@@ -137,6 +148,7 @@ function AppContent() {
                 onOpenUpload={() => setIsUploadOpen(true)}
                 onSelectRecording={(rec) => setActiveRecordingId(rec.recording_id)}
                 onDeleteRecording={requestDeleteRecording}
+                onRetryRecording={handleRetryRecording}
               />
             }
           />
@@ -148,6 +160,7 @@ function AppContent() {
                 activeRecordingId={activeRecordingId}
                 onSelectRecording={(rec) => setActiveRecordingId(rec.recording_id)}
                 onDeleteRecording={requestDeleteRecording}
+                onRetryRecording={handleRetryRecording}
                 onOpenUpload={() => setIsUploadOpen(true)}
               />
             }
@@ -158,6 +171,7 @@ function AppContent() {
               <RecordingWorkspacePage
                 recordings={recordings}
                 onDeleteRecording={requestDeleteRecording}
+                onRetryRecording={handleRetryRecording}
                 onUpdateRecording={handleUpdateRecording}
               />
             }

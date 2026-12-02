@@ -40,6 +40,7 @@ export default function RecordingsPage({
   activeRecordingId,
   onSelectRecording,
   onDeleteRecording,
+  onRetryRecording,
   onOpenUpload
 }) {
   const navigate = useNavigate();
@@ -230,6 +231,7 @@ export default function RecordingsPage({
               isActive={recording.recording_id === activeRecordingId}
               onSelect={handleOpen}
               onDelete={onDeleteRecording}
+              onRetry={onRetryRecording}
             />
           ))}
         </div>

@@ -14,7 +14,7 @@ import {
 import RecordingCard from '../components/RecordingCard';
 import EmptyState from '../components/EmptyState';
 
-export default function DashboardPage({ recordings, onOpenUpload, onSelectRecording, onDeleteRecording }) {
+export default function DashboardPage({ recordings, onOpenUpload, onSelectRecording, onDeleteRecording, onRetryRecording }) {
   const navigate = useNavigate();
 
   // Compute real stats from actual backend recordings
@@ -144,6 +144,7 @@ export default function DashboardPage({ recordings, onOpenUpload, onSelectRecord
                   navigate(`/recordings/${rec.recording_id}`);
                 }}
                 onDelete={onDeleteRecording}
+                onRetry={onRetryRecording}
               />
             ))}
           </div>
