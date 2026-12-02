@@ -1,9 +1,9 @@
 """
 Transactional email delivery for EchoTrace password resets.
 
-Supports Resend (via HTTPS API) and standard SMTP via environment variables.
-Never logs raw reset tokens or email credentials, and disables any local
-development preview mechanism whenever ECHOTRACE_ENV == "production".
+Supports Resend (via HTTPS API: https://api.resend.com/emails) and standard SMTP
+via environment variables. Never logs raw reset tokens, reset URLs containing tokens,
+API keys, or passwords.
 """
 
 import html
@@ -12,7 +12,7 @@ import os
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 from urllib.parse import quote
 
 import httpx
@@ -26,9 +26,17 @@ ENV_PATH = BACKEND_DIR / ".env"
 if ENV_PATH.is_file():
     load_dotenv(dotenv_path=ENV_PATH)
 
+_PLACEHOLDER_DOMAINS = ("echotrace.example.com", "example.com")
+_RESEND_DEFAULT_DEV_SENDER = "EchoTrace <onboarding@resend.dev>"
+
 
 def is_production_env() -> bool:
-    return os.getenv("ECHOTRACE_ENV", "development").strip().lower() == "production"
+    env_val = (
+        os.getenv("ECHOTRACE_ENV")
+        or os.getenv("ENVIRONMENT")
+        or "development"
+    )
+    return env_val.strip().lower() == "production"
 
 
 def get_frontend_base_url() -> str:
@@ -39,6 +47,42 @@ def get_frontend_base_url() -> str:
 def build_reset_link(raw_token: str) -> str:
     base = get_frontend_base_url()
     return f"{base}/reset-password?token={quote(raw_token, safe='')}"
+
+
+def _extract_email_domain(address: str) -> str:
+    cleaned = (address or "").strip()
+    if "<" in cleaned and ">" in cleaned:
+        cleaned = cleaned.split("<", 1)[1].split(">", 1)[0].strip()
+    if "@" not in cleaned:
+        return ""
+    return cleaned.rsplit("@", 1)[1].strip().lower()
+
+
+def _resolve_sender(provider: str) -> str:
+    configured = os.getenv("EMAIL_FROM", "").strip()
+    if configured:
+        domain = _extract_email_domain(configured)
+        if any(domain == ph or domain.endswith(f".{ph}") for ph in _PLACEHOLDER_DOMAINS):
+            raise RuntimeError(
+                f"EMAIL_FROM uses an unverified placeholder domain ({domain}). "
+                "Configure a Resend-verified sender domain in EMAIL_FROM "
+                "(or use 'EchoTrace <onboarding@resend.dev>' in development)."
+            )
+        return configured
+
+    if provider == "resend":
+        if is_production_env():
+            raise RuntimeError(
+                "EMAIL_FROM is not configured. Set EMAIL_FROM to a verified sender domain in backend/.env."
+            )
+        logger.warning(
+            "EMAIL_FROM is not configured; falling back to Resend development sender '%s' "
+            "(Resend restricts onboarding@resend.dev deliveries to your Resend account email until a custom domain is verified).",
+            _RESEND_DEFAULT_DEV_SENDER,
+        )
+        return _RESEND_DEFAULT_DEV_SENDER
+
+    raise RuntimeError("EMAIL_FROM is not configured for SMTP delivery.")
 
 
 def build_password_reset_email(
@@ -91,7 +135,7 @@ def _send_via_resend(
     text_body: str,
     api_key: str,
     sender: str,
-) -> None:
+) -> Dict[str, Any]:
     response = httpx.post(
         "https://api.resend.com/emails",
         headers={
@@ -108,7 +152,34 @@ def _send_via_resend(
         timeout=15.0,
     )
     if response.status_code >= 400:
-        raise RuntimeError(f"Resend email delivery failed with status {response.status_code}.")
+        err_msg = ""
+        err_name = ""
+        try:
+            err_json = response.json()
+            if isinstance(err_json, dict):
+                err_name = str(err_json.get("name") or "")
+                err_msg = str(err_json.get("message") or "")
+        except Exception:
+            err_msg = (response.text or "")[:200]
+        logger.error(
+            "Resend API returned HTTP %s (name=%s): %s",
+            response.status_code,
+            err_name or "unknown",
+            err_msg or "No error detail returned by Resend.",
+        )
+        raise RuntimeError(
+            f"Resend email delivery failed with HTTP {response.status_code}: "
+            f"{err_msg or err_name or 'Request rejected by Resend.'}"
+        )
+
+    message_id = None
+    try:
+        resp_json = response.json()
+        if isinstance(resp_json, dict):
+            message_id = resp_json.get("id")
+    except Exception:
+        pass
+    return {"status_code": response.status_code, "message_id": message_id}
 
 
 def _send_via_smtp(
@@ -160,22 +231,33 @@ def send_password_reset_email(
 ) -> Dict[str, Any]:
     """
     Deliver a password-reset email using Resend or SMTP.
-    Never logs raw_token or credentials.
-    Returns delivery metadata; only returns `dev_reset_url` if explicitly enabled
-    in a non-production environment via ALLOW_DEV_RESET_PREVIEW=true.
+    Never logs raw_token, reset URL, passwords, or API credentials.
     """
+    resend_key = os.getenv("RESEND_API_KEY", "").strip()
+    smtp_host = os.getenv("SMTP_HOST", "").strip()
+    sender_env = os.getenv("EMAIL_FROM", "").strip()
+    frontend_base = get_frontend_base_url()
+
+    provider = "resend" if resend_key else ("smtp" if smtp_host else "none")
+    logger.info(
+        "Preparing password reset email delivery (provider=%s, resend_api_key_configured=%s, "
+        "email_from_configured=%s, frontend_base_url=%s).",
+        provider,
+        "yes" if bool(resend_key) else "no",
+        "yes" if bool(sender_env) else "no",
+        frontend_base,
+    )
+
     reset_url = build_reset_link(raw_token)
     content = build_password_reset_email(
         recipient_name=recipient_name,
         reset_url=reset_url,
         expires_minutes=expires_minutes,
     )
-    sender = os.getenv("EMAIL_FROM", "EchoTrace <no-reply@echotrace.example.com>").strip()
-    resend_key = os.getenv("RESEND_API_KEY", "").strip()
-    smtp_host = os.getenv("SMTP_HOST", "").strip()
 
     if resend_key:
-        _send_via_resend(
+        sender = _resolve_sender("resend")
+        resend_result = _send_via_resend(
             to_email=to_email,
             subject=content["subject"],
             html_body=content["html"],
@@ -183,10 +265,21 @@ def send_password_reset_email(
             api_key=resend_key,
             sender=sender,
         )
-        logger.info("Password reset email dispatched via Resend.")
-        return {"sent": True, "provider": "resend", "dev_reset_url": None}
+        logger.info(
+            "Password reset email accepted by Resend (status=%s, sender=%s).",
+            resend_result.get("status_code"),
+            sender,
+        )
+        return {
+            "sent": True,
+            "provider": "resend",
+            "dev_reset_url": None,
+            "status_code": resend_result.get("status_code"),
+            "message_id": resend_result.get("message_id"),
+        }
 
     if smtp_host:
+        sender = _resolve_sender("smtp")
         _send_via_smtp(
             to_email=to_email,
             subject=content["subject"],
@@ -194,10 +287,11 @@ def send_password_reset_email(
             text_body=content["text"],
             sender=sender,
         )
-        logger.info("Password reset email dispatched via SMTP.")
+        logger.info("Password reset email accepted by SMTP (sender=%s).", sender)
         return {"sent": True, "provider": "smtp", "dev_reset_url": None}
 
     if is_production_env():
+        logger.error("No transactional email provider configured (RESEND_API_KEY/SMTP_HOST missing in production).")
         raise RuntimeError("No transactional email provider configured in production.")
 
     allow_dev_preview = (

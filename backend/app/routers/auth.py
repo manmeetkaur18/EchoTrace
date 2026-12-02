@@ -220,8 +220,8 @@ def _safe_deliver_reset_email(
             raw_token=raw_token,
             expires_minutes=expires_minutes,
         )
-    except Exception as exc:
-        logger.error("Password reset email delivery error: %s", type(exc).__name__)
+    except Exception:
+        logger.exception("Password reset email delivery failed")
 
 
 @router.post(
@@ -266,8 +266,8 @@ def forgot_password_endpoint(
                     expires_minutes=expires_minutes,
                 )
                 dev_reset_url = delivery.get("dev_reset_url")
-            except Exception as exc:
-                logger.error("Password reset email delivery error: %s", type(exc).__name__)
+            except Exception:
+                logger.exception("Password reset email delivery failed")
         else:
             background_tasks.add_task(
                 _safe_deliver_reset_email,

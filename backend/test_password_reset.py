@@ -323,5 +323,145 @@ class TestPasswordResetFlow(unittest.TestCase):
                 )
 
 
+class TestEmailServiceResend(unittest.TestCase):
+    """Focused unit tests for email_service Resend diagnostics, error handling, and secret safety."""
+
+    def test_missing_api_key_detected_without_raising_in_dev(self):
+        with patch.dict(
+            os.environ,
+            {
+                "ECHOTRACE_ENV": "development",
+                "ENVIRONMENT": "development",
+                "RESEND_API_KEY": "",
+                "SMTP_HOST": "",
+                "EMAIL_FROM": "",
+                "ALLOW_DEV_RESET_PREVIEW": "false",
+            },
+            clear=False,
+        ):
+            with self.assertLogs("app.services.email_service", level="INFO") as logs:
+                res = email_service.send_password_reset_email(
+                    to_email="user@gmail.com",
+                    recipient_name="Test User",
+                    raw_token="secret-reset-tok-abc999",
+                )
+        self.assertFalse(res["sent"])
+        self.assertEqual(res["provider"], "unconfigured")
+        joined = "\n".join(logs.output)
+        self.assertIn("resend_api_key_configured=no", joined)
+        self.assertNotIn("secret-reset-tok-abc999", joined)
+
+    def test_resend_config_and_successful_delivery_logs_safely(self):
+        fake_key = "re_test_key_never_log_me_12345"
+        raw_tok = "tok_secret_value_never_log_67890"
+        mock_resp = type(
+            "Resp",
+            (),
+            {"status_code": 200, "json": staticmethod(lambda: {"id": "email_123"}), "text": "{}"},
+        )()
+
+        with patch.dict(
+            os.environ,
+            {
+                "ECHOTRACE_ENV": "development",
+                "RESEND_API_KEY": fake_key,
+                "EMAIL_FROM": "EchoTrace <onboarding@resend.dev>",
+                "FRONTEND_BASE_URL": "http://localhost:5173",
+            },
+            clear=False,
+        ), patch("app.services.email_service.httpx.post", return_value=mock_resp) as mock_post:
+            with self.assertLogs("app.services.email_service", level="INFO") as logs:
+                res = email_service.send_password_reset_email(
+                    to_email="user@gmail.com",
+                    recipient_name="Alice",
+                    raw_token=raw_tok,
+                )
+
+        self.assertTrue(res["sent"])
+        self.assertEqual(res["provider"], "resend")
+        self.assertEqual(res["status_code"], 200)
+        self.assertEqual(res["message_id"], "email_123")
+
+        call_kwargs = mock_post.call_args
+        self.assertEqual(call_kwargs.args[0], "https://api.resend.com/emails")
+        self.assertEqual(call_kwargs.kwargs["headers"]["Authorization"], f"Bearer {fake_key}")
+        payload = call_kwargs.kwargs["json"]
+        self.assertEqual(payload["from"], "EchoTrace <onboarding@resend.dev>")
+        self.assertEqual(payload["to"], ["user@gmail.com"])
+        self.assertEqual(payload["subject"], "Reset your EchoTrace password")
+        self.assertIn(f"http://localhost:5173/reset-password?token={raw_tok}", payload["html"])
+        self.assertIn(f"http://localhost:5173/reset-password?token={raw_tok}", payload["text"])
+
+        joined = "\n".join(logs.output)
+        self.assertIn("provider=resend", joined)
+        self.assertIn("resend_api_key_configured=yes", joined)
+        self.assertIn("email_from_configured=yes", joined)
+        self.assertIn("status=200", joined)
+        self.assertNotIn(raw_tok, joined)
+        self.assertNotIn(fake_key, joined)
+
+    def test_placeholder_example_domain_and_resend_failure_produce_useful_errors(self):
+        fake_key = "re_test_key_never_log_me_999"
+        raw_tok = "tok_secret_value_never_log_11111"
+
+        # Placeholder domain rejected cleanly before calling Resend
+        with patch.dict(
+            os.environ,
+            {
+                "ECHOTRACE_ENV": "development",
+                "RESEND_API_KEY": fake_key,
+                "EMAIL_FROM": "EchoTrace <no-reply@echotrace.example.com>",
+            },
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                email_service.send_password_reset_email(
+                    to_email="user@gmail.com",
+                    recipient_name="Alice",
+                    raw_token=raw_tok,
+                )
+            self.assertIn("unverified placeholder domain", str(ctx.exception))
+
+        # Resend HTTP 403 error surfaces useful message and logs status without exposing secrets
+        fail_resp = type(
+            "Resp",
+            (),
+            {
+                "status_code": 403,
+                "json": staticmethod(
+                    lambda: {
+                        "name": "validation_error",
+                        "message": "You can only send testing emails to your own email address.",
+                    }
+                ),
+                "text": "validation_error",
+            },
+        )()
+
+        with patch.dict(
+            os.environ,
+            {
+                "ECHOTRACE_ENV": "development",
+                "RESEND_API_KEY": fake_key,
+                "EMAIL_FROM": "EchoTrace <onboarding@resend.dev>",
+            },
+            clear=False,
+        ), patch("app.services.email_service.httpx.post", return_value=fail_resp):
+            with self.assertLogs("app.services.email_service", level="ERROR") as logs:
+                with self.assertRaises(RuntimeError) as fail_ctx:
+                    email_service.send_password_reset_email(
+                        to_email="other@gmail.com",
+                        recipient_name="Other",
+                        raw_token=raw_tok,
+                    )
+
+        self.assertIn("HTTP 403", str(fail_ctx.exception))
+        self.assertIn("You can only send testing emails to your own email address", str(fail_ctx.exception))
+        joined = "\n".join(logs.output)
+        self.assertIn("HTTP 403", joined)
+        self.assertNotIn(raw_tok, joined)
+        self.assertNotIn(fake_key, joined)
+
+
 if __name__ == "__main__":
     unittest.main()
