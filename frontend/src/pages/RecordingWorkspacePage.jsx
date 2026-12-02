@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -8,15 +8,25 @@ import {
   Trash2,
   AlertTriangle,
   Loader2,
-  FileAudio,
-  Film,
-  RefreshCw
+  RefreshCw,
+  Columns2,
+  Maximize2,
+  FileText,
 } from 'lucide-react';
 import MediaPlayer from '../components/MediaPlayer';
 import TranscriptViewer from '../components/TranscriptViewer';
 import AIChatPanel from '../components/AIChatPanel';
 import { StatusBadge, STAGE_LABELS } from '../components/RecordingCard';
 import { getRecordingStatus, getRecordingTranscript } from '../api';
+
+const LAYOUT_STORAGE_KEY = 'echotrace_workspace_layout';
+const SPLIT_STORAGE_KEY = 'echotrace_workspace_split_pct';
+
+const LAYOUT_OPTIONS = [
+  { id: 'side-by-side', label: 'Side by Side', icon: Columns2, defaultPct: 45 },
+  { id: 'focus-video', label: 'Focus Mode', icon: Maximize2, defaultPct: 60 },
+  { id: 'transcript-focus', label: 'Transcript Focus', icon: FileText, defaultPct: 34 },
+];
 
 function formatDuration(seconds) {
   if (!seconds || seconds <= 0) return '—';
@@ -35,19 +45,36 @@ function formatDate(val) {
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+function readStoredLayout() {
+  try {
+    const saved = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (LAYOUT_OPTIONS.some((opt) => opt.id === saved)) return saved;
+  } catch (_) {}
+  return 'side-by-side';
+}
+
+function readStoredSplitPct() {
+  try {
+    const raw = parseFloat(localStorage.getItem(SPLIT_STORAGE_KEY));
+    if (!isNaN(raw) && raw >= 32 && raw <= 68) return raw;
+  } catch (_) {}
+  return 45;
+}
+
 export default function RecordingWorkspacePage({
   recordings,
   onDeleteRecording,
   onRetryRecording,
-  onUpdateRecording
+  onUpdateRecording,
 }) {
   const { id } = useParams();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const playerRef = useRef(null);
+  const splitContainerRef = useRef(null);
 
   const [currentRecording, setCurrentRecording] = useState(() => {
-    return recordings.find(r => r.recording_id === id) || null;
+    return recordings.find((r) => r.recording_id === id) || null;
   });
   const [transcriptChunks, setTranscriptChunks] = useState([]);
   const [isLoadingTranscript, setIsLoadingTranscript] = useState(false);
@@ -58,9 +85,14 @@ export default function RecordingWorkspacePage({
   });
   const [loadError, setLoadError] = useState(null);
 
+  const [layoutMode, setLayoutMode] = useState(readStoredLayout);
+  const [customLeftPct, setCustomLeftPct] = useState(readStoredSplitPct);
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
+  const [mobileSection, setMobileSection] = useState('both'); // 'transcript' | 'ai' | 'both'
+
   // Sync state if id or recordings prop changes
   useEffect(() => {
-    const found = recordings.find(r => r.recording_id === id);
+    const found = recordings.find((r) => r.recording_id === id);
     if (found) {
       setCurrentRecording(found);
     }
@@ -131,12 +163,60 @@ export default function RecordingWorkspacePage({
     return () => clearInterval(interval);
   }, [currentRecording]);
 
-  const handleSeek = (seconds) => {
+  const handleSelectLayout = useCallback((mode) => {
+    setLayoutMode(mode);
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, mode);
+    } catch (_) {}
+  }, []);
+
+  // Drag-resize handler for desktop split columns
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+
+    const handlePointerMove = (e) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+
+      const rawPct = ((e.clientX - rect.left) / rect.width) * 100;
+      const clamped = Math.round(Math.max(32, Math.min(68, rawPct)) * 10) / 10;
+      setCustomLeftPct(clamped);
+      setLayoutMode('side-by-side');
+      try {
+        localStorage.setItem(SPLIT_STORAGE_KEY, String(clamped));
+        localStorage.setItem(LAYOUT_STORAGE_KEY, 'side-by-side');
+      } catch (_) {}
+    };
+
+    const handlePointerUp = () => {
+      setIsDraggingSplit(false);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [isDraggingSplit]);
+
+  const handleResizerDoubleClick = () => {
+    setCustomLeftPct(45);
+    setLayoutMode('side-by-side');
+    try {
+      localStorage.setItem(SPLIT_STORAGE_KEY, '45');
+      localStorage.setItem(LAYOUT_STORAGE_KEY, 'side-by-side');
+    } catch (_) {}
+  };
+
+  const handleSeek = useCallback((seconds) => {
     setTargetSeekTime(seconds);
     if (playerRef.current) {
       playerRef.current.seekTo(seconds);
     }
-  };
+  }, []);
 
   if (!currentRecording && !loadError) {
     return (
@@ -166,14 +246,20 @@ export default function RecordingWorkspacePage({
     );
   }
 
-  const isVideo = currentRecording.media_type === 'video';
+  const activeLayoutOption = LAYOUT_OPTIONS.find((opt) => opt.id === layoutMode) || LAYOUT_OPTIONS[0];
+  const leftWidthPct = layoutMode === 'side-by-side' ? customLeftPct : activeLayoutOption.defaultPct;
 
   return (
-    <div className="page-content" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)', height: '100%', overflowY: 'auto' }}>
-      {/* Workspace Header / Breadcrumbs */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 'var(--space-3)', paddingBottom: 'var(--space-2)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', minWidth: 0 }}>
-          <button className="btn btn-ghost btn-icon btn-sm" onClick={() => navigate('/recordings')} title="Back to recordings" aria-label="Back to recordings">
+    <div className={`workspace-page workspace-mode-${layoutMode}`}>
+      {/* Workspace Header / Breadcrumbs + Layout Selector */}
+      <div className="workspace-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', minWidth: 0, flex: '1 1 240px' }}>
+          <button
+            className="btn btn-ghost btn-icon btn-sm"
+            onClick={() => navigate('/recordings')}
+            title="Back to recordings"
+            aria-label="Back to recordings"
+          >
             <ArrowLeft size={16} />
           </button>
           <div style={{ minWidth: 0 }}>
@@ -187,7 +273,27 @@ export default function RecordingWorkspacePage({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
+          <div className="workspace-layout-controls" role="group" aria-label="Workspace layout mode">
+            {LAYOUT_OPTIONS.map((opt) => {
+              const Icon = opt.icon;
+              const isActive = layoutMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`workspace-layout-btn${isActive ? ' active' : ''}`}
+                  onClick={() => handleSelectLayout(opt.id)}
+                  title={opt.label}
+                  aria-pressed={isActive}
+                >
+                  <Icon size={13} />
+                  <span className="layout-label-text">{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
             <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <Clock size={12} /> {formatDuration(currentRecording.duration_seconds)}
@@ -205,9 +311,7 @@ export default function RecordingWorkspacePage({
           <button
             className="btn btn-ghost btn-icon btn-sm"
             style={{ color: 'var(--color-danger)' }}
-            onClick={() => {
-              onDeleteRecording(currentRecording.recording_id);
-            }}
+            onClick={() => onDeleteRecording(currentRecording.recording_id)}
             title="Delete this recording"
             aria-label="Delete this recording"
           >
@@ -218,14 +322,14 @@ export default function RecordingWorkspacePage({
 
       {/* Processing Alert Banner */}
       {currentRecording.status === 'processing' && (
-        <div className="alert alert-warning animate-fade-up">
+        <div className="alert alert-warning animate-fade-up" style={{ flexShrink: 0 }}>
           <Loader2 size={16} style={{ animation: 'spin 1s linear infinite', flexShrink: 0, marginTop: 2 }} />
           <div className="alert-body">
             <p className="alert-title">
               {STAGE_LABELS[currentRecording.processing_stage] || 'Processing Ingestion Pipeline'}
             </p>
             <p className="alert-message">
-              Retrieving media, extracting audio, transcribing with timestamps, and indexing vector chunks in ChromaDB. Playback and Q&A will activate automatically once complete.
+              Retrieving media, extracting audio, transcribing with timestamps, and indexing vector chunks in ChromaDB. Playback and Q&amp;A will activate automatically once complete.
             </p>
           </div>
         </div>
@@ -233,7 +337,7 @@ export default function RecordingWorkspacePage({
 
       {/* Failure Banner */}
       {currentRecording.status === 'failed' && (
-        <div className="alert alert-danger animate-fade-up" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
+        <div className="alert alert-danger animate-fade-up" style={{ flexShrink: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
             <AlertTriangle size={18} style={{ flexShrink: 0 }} />
             <div className="alert-body">
@@ -260,34 +364,98 @@ export default function RecordingWorkspacePage({
         </div>
       )}
 
-      {/* Upper Panel: Media Player */}
-      <MediaPlayer
-        ref={playerRef}
-        recording={currentRecording}
-        onTimeUpdate={setCurrentTime}
-        targetSeekTime={targetSeekTime}
-      />
+      {/* Side-by-Side Split Workspace */}
+      <div ref={splitContainerRef} className="workspace-split">
+        {/* Left Panel: Single Persistent Media Player + AI Q&A */}
+        <div className="workspace-left-col" style={{ width: `${leftWidthPct}%` }}>
+          <div className="workspace-player-slot">
+            <MediaPlayer
+              ref={playerRef}
+              recording={currentRecording}
+              onTimeUpdate={setCurrentTime}
+              targetSeekTime={targetSeekTime}
+            />
+          </div>
 
-      {/* Lower Panels: Split between AI Chat and Transcript */}
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(340px, 1.2fr) minmax(300px, 1fr)',
-        gap: 'var(--space-4)',
-        minHeight: 460
-      }}>
-        {/* Left: AI Evidence Q&A */}
-        <AIChatPanel
-          activeRecordingId={currentRecording.status === 'ready' ? currentRecording.recording_id : null}
-          onSeek={handleSeek}
+          {/* Mobile Section Navigation (hidden on desktop/tablet) */}
+          <div className="workspace-mobile-tabs" role="tablist" aria-label="Workspace sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileSection === 'both'}
+              className={`workspace-mobile-tab${mobileSection === 'both' ? ' active' : ''}`}
+              onClick={() => setMobileSection('both')}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileSection === 'transcript'}
+              className={`workspace-mobile-tab${mobileSection === 'transcript' ? ' active' : ''}`}
+              onClick={() => setMobileSection('transcript')}
+            >
+              Transcript
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileSection === 'ai'}
+              className={`workspace-mobile-tab${mobileSection === 'ai' ? ' active' : ''}`}
+              onClick={() => setMobileSection('ai')}
+            >
+              Ask AI
+            </button>
+          </div>
+
+          <div className={`workspace-ai-slot${mobileSection === 'transcript' ? ' mobile-hidden' : ''}`}>
+            <AIChatPanel
+              activeRecordingId={currentRecording.status === 'ready' ? currentRecording.recording_id : null}
+              onSeek={handleSeek}
+            />
+          </div>
+        </div>
+
+        {/* Resizable Split Handle (Desktop) */}
+        <div
+          className={`workspace-resizer${isDraggingSplit ? ' dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize video and transcript panels"
+          aria-valuenow={Math.round(leftWidthPct)}
+          aria-valuemin={32}
+          aria-valuemax={68}
+          tabIndex={0}
+          title="Drag to resize panels (double-click to reset to 45%)"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            setIsDraggingSplit(true);
+          }}
+          onDoubleClick={handleResizerDoubleClick}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+              e.preventDefault();
+              const delta = e.key === 'ArrowRight' ? 3 : -3;
+              const next = Math.max(32, Math.min(68, leftWidthPct + delta));
+              setCustomLeftPct(next);
+              setLayoutMode('side-by-side');
+              try {
+                localStorage.setItem(SPLIT_STORAGE_KEY, String(next));
+                localStorage.setItem(LAYOUT_STORAGE_KEY, 'side-by-side');
+              } catch (_) {}
+            }
+          }}
         />
 
-        {/* Right: Timestamped Transcript */}
-        <TranscriptViewer
-          chunks={transcriptChunks}
-          currentTime={currentTime}
-          onSeek={handleSeek}
-          isLoading={isLoadingTranscript}
-        />
+        {/* Right Panel: Independently Scrollable Transcript */}
+        <div className={`workspace-right-col${mobileSection === 'ai' ? ' mobile-hidden' : ''}`}>
+          <TranscriptViewer
+            chunks={transcriptChunks}
+            currentTime={currentTime}
+            onSeek={handleSeek}
+            isLoading={isLoadingTranscript}
+          />
+        </div>
       </div>
     </div>
   );

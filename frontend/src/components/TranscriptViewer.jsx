@@ -1,5 +1,5 @@
-import React, { useRef, useEffect } from 'react';
-import { FileText, Loader2 } from 'lucide-react';
+import React, { useRef, useEffect, useState, useCallback } from 'react';
+import { FileText, Loader2, LocateFixed } from 'lucide-react';
 import EmptyState from './EmptyState';
 
 function formatTime(seconds) {
@@ -7,12 +7,16 @@ function formatTime(seconds) {
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   const s = Math.floor(seconds % 60);
-  if (h > 0) return `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
-  return `${m}:${String(s).padStart(2,'0')}`;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoading }) {
+  const scrollContainerRef = useRef(null);
   const activeRef = useRef(null);
+  const isProgrammaticScrollRef = useRef(false);
+  const manualPauseUntilRef = useRef(0);
+  const [followPaused, setFollowPaused] = useState(false);
 
   // Find the active chunk by current playback time
   const activeIndex = chunks.findIndex((chunk, i) => {
@@ -21,12 +25,46 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
     return currentTime >= start && currentTime < end;
   });
 
-  // Auto-scroll to active chunk
+  const scrollActiveIntoContainer = useCallback((behavior = 'smooth') => {
+    const container = scrollContainerRef.current;
+    const target = activeRef.current;
+    if (!container || !target) return;
+
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const margin = 48;
+
+    const outOfView = tRect.top < cRect.top + margin || tRect.bottom > cRect.bottom - margin;
+    if (!outOfView) return;
+
+    const targetTop =
+      container.scrollTop + (tRect.top - cRect.top) - container.clientHeight / 2 + tRect.height / 2;
+
+    isProgrammaticScrollRef.current = true;
+    container.scrollTo({ top: Math.max(0, targetTop), behavior });
+    window.setTimeout(() => {
+      isProgrammaticScrollRef.current = false;
+    }, 350);
+  }, []);
+
+  // Auto-scroll strictly within transcript container when user is not manually reading elsewhere
   useEffect(() => {
-    if (activeRef.current) {
-      activeRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  }, [activeIndex]);
+    if (activeIndex < 0) return;
+    if (Date.now() < manualPauseUntilRef.current) return;
+    scrollActiveIntoContainer('smooth');
+  }, [activeIndex, scrollActiveIntoContainer]);
+
+  const handleManualScroll = () => {
+    if (isProgrammaticScrollRef.current) return;
+    manualPauseUntilRef.current = Date.now() + 6000;
+    setFollowPaused(true);
+  };
+
+  const handleResumeFollow = () => {
+    manualPauseUntilRef.current = 0;
+    setFollowPaused(false);
+    scrollActiveIntoContainer('smooth');
+  };
 
   return (
     <div className="transcript-container" style={{ height: '100%' }}>
@@ -35,14 +73,34 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
           <FileText size={15} color="var(--color-text-muted)" />
           <span style={{ fontWeight: 'var(--weight-semibold)', fontSize: 'var(--text-sm)' }}>Transcript</span>
         </div>
-        {chunks.length > 0 && (
-          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-            {chunks.length} segments
-          </span>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+          {followPaused && activeIndex >= 0 && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={handleResumeFollow}
+              style={{ fontSize: 'var(--text-xs)', padding: '2px 8px', height: 24, gap: 4 }}
+              title="Jump back to currently playing segment"
+            >
+              <LocateFixed size={12} />
+              Follow playback
+            </button>
+          )}
+          {chunks.length > 0 && (
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
+              {chunks.length} segments
+            </span>
+          )}
+        </div>
       </div>
 
-      <div className="transcript-scroll" aria-label="Transcript segments" aria-live="polite">
+      <div
+        ref={scrollContainerRef}
+        className="transcript-scroll"
+        aria-label="Transcript segments"
+        aria-live="polite"
+        onScroll={handleManualScroll}
+      >
         {isLoading && (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 'var(--space-3)', padding: 'var(--space-8)', color: 'var(--color-text-muted)' }}>
             <Loader2 size={20} style={{ animation: 'spin 1s linear infinite' }} />
@@ -68,7 +126,12 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
               onClick={() => onSeek?.(chunk.start ?? 0)}
               role="button"
               tabIndex={0}
-              onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') onSeek?.(chunk.start ?? 0); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSeek?.(chunk.start ?? 0);
+                }
+              }}
               aria-label={`Seek to ${formatTime(chunk.start)}: ${chunk.text}`}
               title={`Click to seek to ${formatTime(chunk.start)}`}
             >

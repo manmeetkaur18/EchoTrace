@@ -27,6 +27,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
     seekTo: (seconds) => {
       if (mediaRef.current) {
         mediaRef.current.currentTime = Math.max(0, seconds);
+        mediaRef.current.play().catch(() => {});
       }
     },
   }));
@@ -151,9 +152,16 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
 
       <div className="player-controls">
         {/* Title */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-          {isVideo ? <Film size={14} color="var(--color-text-muted)" /> : <Mic size={14} color="var(--color-text-muted)" />}
-          <p className="player-title truncate">{recording.original_filename}</p>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', minWidth: 0 }}>
+            {isVideo ? <Film size={14} color="var(--color-text-muted)" /> : <Mic size={14} color="var(--color-accent-fg)" />}
+            <p className="player-title truncate">{recording.original_filename}</p>
+          </div>
+          {!isVideo && (
+            <span className="badge" style={{ fontSize: '10px', flexShrink: 0 }}>
+              Audio
+            </span>
+          )}
         </div>
 
         {/* Progress bar */}
