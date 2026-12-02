@@ -300,7 +300,7 @@ export default function RecordingWorkspacePage({
             </span>
             {currentRecording.chunk_count != null && (
               <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <Layers size={12} /> {currentRecording.chunk_count} chunks
+                <Layers size={12} /> {currentRecording.chunk_count} sections
               </span>
             )}
             <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -326,10 +326,10 @@ export default function RecordingWorkspacePage({
           <Loader2 size={16} style={{ animation: 'spin 1s linear infinite', flexShrink: 0, marginTop: 2 }} />
           <div className="alert-body">
             <p className="alert-title">
-              {STAGE_LABELS[currentRecording.processing_stage] || 'Processing Ingestion Pipeline'}
+              {STAGE_LABELS[currentRecording.processing_stage] || 'Preparing your recording'}
             </p>
             <p className="alert-message">
-              Retrieving media, extracting audio, transcribing with timestamps, and indexing vector chunks in ChromaDB. Playback and Q&amp;A will activate automatically once complete.
+              Creating a searchable transcript and preparing questions and answers. Playback and Q&amp;A will unlock automatically once complete.
             </p>
           </div>
         </div>
@@ -341,8 +341,8 @@ export default function RecordingWorkspacePage({
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
             <AlertTriangle size={18} style={{ flexShrink: 0 }} />
             <div className="alert-body">
-              <p className="alert-title">Ingestion Failed</p>
-              <p className="alert-message">{currentRecording.error_message || 'An error occurred during ingestion.'}</p>
+              <p className="alert-title">Processing Failed</p>
+              <p className="alert-message">{currentRecording.error_message || 'We could not finish preparing this recording.'}</p>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 'var(--space-2)' }}>

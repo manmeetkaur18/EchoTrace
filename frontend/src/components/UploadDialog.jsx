@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Upload,
   Link2,
@@ -69,8 +69,8 @@ function formatDuration(seconds) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export default function UploadDialog({ open, onClose, onUploadSuccess }) {
-  const [tab, setTab] = useState('file');
+export default function UploadDialog({ open, initialTab = 'file', onClose, onUploadSuccess }) {
+  const [tab, setTab] = useState(initialTab === 'url' ? 'url' : 'file');
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileError, setFileError] = useState('');
@@ -86,6 +86,12 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
   const fileInputRef = useRef(null);
   const { addToast } = useToast();
 
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab === 'url' ? 'url' : 'file');
+    }
+  }, [open, initialTab]);
+
   if (!open) return null;
 
   const reset = () => {
@@ -97,7 +103,7 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
     setPreviewData(null);
     setIsPreviewing(false);
     setIsUploading(false);
-    setTab('file');
+    setTab(initialTab === 'url' ? 'url' : 'file');
   };
 
   const handleClose = () => {
@@ -259,7 +265,7 @@ export default function UploadDialog({ open, onClose, onUploadSuccess }) {
             onClick={() => !isUploading && !isPreviewing && setTab('url')}
           >
             <Link2 size={14} />
-            Import from URL
+            Add a Link
           </button>
         </div>
 

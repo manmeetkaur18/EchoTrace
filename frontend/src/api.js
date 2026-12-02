@@ -12,7 +12,7 @@ function getApiBaseUrl() {
   }
   if (typeof window !== 'undefined' && window.location) {
     const port = window.location.port;
-    if (port === '5173' || !port) {
+    if (port === '5174' || port === '5173' || !port) {
       return '';
     }
     const host = window.location.hostname;
@@ -183,6 +183,64 @@ export async function requestPasswordReset(email) {
 }
 
 /**
+ * Auth: Update the current user's display name.
+ */
+export async function updateUserProfile({ name }) {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/me`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Could not update your profile.');
+  }
+  return await res.json();
+}
+
+/**
+ * Auth: Change password for the signed-in user and refresh the active session.
+ */
+export async function changeUserPassword({ currentPassword, newPassword }) {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/change-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Could not update your password.');
+  }
+  const data = await res.json();
+  if (data.access_token) {
+    setStoredAuthToken(data.access_token);
+  }
+  return data;
+}
+
+/**
+ * Auth: Return active session count for the current user.
+ */
+export async function fetchSessionSummary() {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/sessions/summary`);
+  if (!res.ok) {
+    throw await parseApiError(res, 'Could not load session details.');
+  }
+  return await res.json();
+}
+
+/**
+ * Auth: Sign out all other active sessions while staying signed in here.
+ */
+export async function logoutOtherSessions() {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/logout-other-sessions`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Could not sign out other devices.');
+  }
+  return await res.json();
+}
+
+/**
  * Auth: Verify whether a password reset token is valid and active.
  */
 export async function verifyResetToken(token) {
@@ -271,11 +329,11 @@ export async function ingestMediaUrl(url, requestedEpisode = null, force = false
     });
   } catch (netErr) {
     console.error('URL ingest fetch failed:', netErr);
-    throw new Error('Connection failed while requesting URL ingestion.');
+    throw new Error('Connection failed while importing that link. Please try again.');
   }
 
   if (!res.ok) {
-    throw await parseApiError(res, 'Failed to ingest URL');
+    throw await parseApiError(res, 'Failed to import link');
   }
 
   return await res.json();
@@ -378,7 +436,7 @@ export async function askRAGQuestion(query, recordingId = null, topK = 5) {
     });
   } catch (netErr) {
     console.error('RAG query fetch failed:', netErr);
-    throw new Error('Connection failed while running the RAG query. Please ensure the backend server is running.');
+    throw new Error('Connection failed while generating your answer. Please ensure EchoTrace is online.');
   }
 
   if (!res.ok) {

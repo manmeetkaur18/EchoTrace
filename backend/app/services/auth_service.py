@@ -573,3 +573,142 @@ def reset_password_with_token(
         "success": True,
         "message": "Your password has been reset. Please sign in with your new password.",
     }
+
+
+def update_user_profile(
+    user_id: str,
+    name: str,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Update the authenticated user's display name in SQLite."""
+    clean_name = normalize_name(name)
+    init_auth_tables(db_path)
+    now = time.time()
+
+    with get_db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cursor = conn.execute(
+                "UPDATE users SET name = ?, updated_at = ? WHERE id = ?;",
+                (clean_name, now, user_id),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                conn.execute("ROLLBACK;")
+                raise InvalidCredentialsError("User account not found.")
+            row = conn.execute(
+                "SELECT id, name, email, created_at FROM users WHERE id = ?;",
+                (user_id,),
+            ).fetchone()
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
+    return _public_user_dict(row)
+
+
+def change_user_password(
+    user_id: str,
+    current_password: str,
+    new_password: str,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """
+    Verify the user's current password via Argon2id, update to the new Argon2id hash,
+    revoke all prior sessions, and issue a fresh active session for the caller.
+    """
+    if not isinstance(current_password, str) or not current_password:
+        raise InvalidCredentialsError("Current password is incorrect.")
+
+    init_auth_tables(db_path)
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, name, email, password_hash, created_at FROM users WHERE id = ?;",
+            (user_id,),
+        ).fetchone()
+
+    if row is None or not verify_password(current_password, row["password_hash"]):
+        raise InvalidCredentialsError("Current password is incorrect.")
+
+    new_pw_hash = hash_password(new_password)
+    now = time.time()
+
+    with get_db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?;",
+                (new_pw_hash, now, user_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked = 1 WHERE user_id = ?;",
+                (user_id,),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
+    session_info = _create_session_for_user(user_id, db_path=db_path)
+    return {
+        "user": _public_user_dict(row),
+        "access_token": session_info["access_token"],
+        "token_type": "bearer",
+        "expires_at": session_info["expires_at"],
+    }
+
+
+def get_active_session_count(
+    user_id: str,
+    db_path: Optional[Union[str, Path]] = None,
+) -> int:
+    """Return the count of non-revoked, non-expired sessions for `user_id`."""
+    init_auth_tables(db_path)
+    now = time.time()
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM sessions
+            WHERE user_id = ? AND revoked = 0 AND expires_at > ?;
+            """,
+            (user_id, now),
+        ).fetchone()
+    return int(row["cnt"]) if row is not None else 0
+
+
+def revoke_other_sessions(
+    user_id: str,
+    current_raw_token: Optional[str],
+    db_path: Optional[Union[str, Path]] = None,
+) -> int:
+    """Revoke all active sessions for `user_id` except the caller's current token."""
+    init_auth_tables(db_path)
+    keep_hash = _hash_session_token(current_raw_token.strip()) if current_raw_token else ""
+
+    with get_db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            if keep_hash:
+                cursor = conn.execute(
+                    """
+                    UPDATE sessions
+                    SET revoked = 1
+                    WHERE user_id = ? AND revoked = 0 AND token_hash != ?;
+                    """,
+                    (user_id, keep_hash),
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE sessions SET revoked = 1 WHERE user_id = ? AND revoked = 0;",
+                    (user_id,),
+                )
+            revoked_count = int(cursor.rowcount or 0)
+            conn.execute("COMMIT;")
+            return revoked_count
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise

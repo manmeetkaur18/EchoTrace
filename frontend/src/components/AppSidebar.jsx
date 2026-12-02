@@ -42,7 +42,7 @@ export default function AppSidebar({
           </div>
           <div>
             <div className="sidebar-logo-name">EchoTrace</div>
-            <div className="sidebar-logo-tagline">AI Evidence Retrieval</div>
+            <div className="sidebar-logo-tagline">Searchable Recordings</div>
           </div>
           <button
             className="btn btn-ghost btn-icon btn-sm hamburger-btn"
@@ -83,13 +83,14 @@ export default function AppSidebar({
                 type="button"
                 className="sidebar-nav-item"
                 style={{ width: '100%', textAlign: 'left', border: 'none', background: 'transparent', cursor: 'pointer' }}
+                title="Upload a file or add a supported link"
                 onClick={() => {
                   closeMobile();
-                  onRequestUpload?.();
+                  onRequestUpload?.('file');
                 }}
               >
                 <Upload size={15} className="nav-icon" />
-                <span>Upload</span>
+                <span>Add Recording</span>
               </button>
 
               <span className="sidebar-nav-label" style={{ marginTop: 'var(--space-3)' }}>Account</span>
@@ -128,28 +129,31 @@ export default function AppSidebar({
                 type="button"
                 className="sidebar-nav-item"
                 style={{ width: '100%', textAlign: 'left', border: 'none', background: 'transparent', cursor: 'pointer' }}
+                title="Upload a file or add a supported link"
                 onClick={() => {
                   closeMobile();
-                  onRequestUpload?.();
+                  onRequestUpload?.('file');
                 }}
               >
                 <Upload size={15} className="nav-icon" />
-                <span>Upload</span>
+                <span>Add Recording</span>
               </button>
 
               <NavLink
                 to="/search"
                 className={({ isActive }) => `sidebar-nav-item${isActive ? ' active' : ''}`}
                 onClick={closeMobile}
+                title="Search transcripts and ask questions"
               >
                 <Search size={15} className="nav-icon" />
-                <span>AI Search</span>
+                <span>Search &amp; Q&amp;A</span>
               </NavLink>
 
               <NavLink
                 to="/settings"
                 className={({ isActive }) => `sidebar-nav-item${isActive ? ' active' : ''}`}
                 onClick={closeMobile}
+                title="Manage account, preferences, privacy, and help"
               >
                 <Settings size={15} className="nav-icon" />
                 <span>Settings</span>
@@ -196,9 +200,16 @@ export default function AppSidebar({
             </div>
           )}
 
-          <div className="sidebar-status">
+          <div
+            className="sidebar-status"
+            title={
+              isBackendOnline
+                ? 'Your workspace is connected and ready.'
+                : 'Workspace service is currently unreachable.'
+            }
+          >
             <span className={`status-dot ${isBackendOnline ? 'online' : 'offline'}`} />
-            <span>{isBackendOnline ? 'API connected' : 'API disconnected'}</span>
+            <span>{isBackendOnline ? 'Service ready' : 'Service offline'}</span>
           </div>
         </div>
       </aside>

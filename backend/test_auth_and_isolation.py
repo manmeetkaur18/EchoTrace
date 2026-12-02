@@ -344,6 +344,87 @@ class TestAuthAndUserIsolation(unittest.TestCase):
                 )
                 self.assertIn(bad_res.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_422_UNPROCESSABLE_ENTITY))
 
+    def test_user_account_and_security_settings_endpoints(self):
+        # Unauthenticated calls rejected with 401
+        anon = TestClient(app)
+        self.assertEqual(anon.patch("/api/auth/me", json={"name": "Nope"}).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(
+            anon.post("/api/auth/change-password", json={"current_password": "a", "new_password": "NewPassword!9"}).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(anon.get("/api/auth/sessions/summary").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(anon.post("/api/auth/logout-other-sessions").status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Create primary session & a second session for the same user
+        c1, signup_res = self._signup("Original Name", "settings.user@example.com", "OldSettingsPw1!")
+        self.assertEqual(signup_res.status_code, status.HTTP_201_CREATED)
+        token1 = signup_res.json()["access_token"]
+
+        c2 = TestClient(app)
+        login_res = c2.post(
+            "/api/auth/login",
+            json={"email": "settings.user@example.com", "password": "OldSettingsPw1!"},
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
+
+        # Update display name cleanly
+        upd_res = c1.patch("/api/auth/me", json={"name": "Updated Display"})
+        self.assertEqual(upd_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(upd_res.json()["name"], "Updated Display")
+        self.assertEqual(c2.get("/api/auth/me").json()["name"], "Updated Display")
+
+        # Active session summary sees both active sessions
+        sum_res = c1.get("/api/auth/sessions/summary")
+        self.assertEqual(sum_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(sum_res.json()["active_sessions"], 2)
+
+        # Sign out other sessions keeps c1 signed in and revokes c2
+        other_res = c1.post(
+            "/api/auth/logout-other-sessions",
+            headers={"Authorization": f"Bearer {token1}"},
+        )
+        self.assertEqual(other_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(other_res.json()["revoked_count"], 1)
+        self.assertEqual(other_res.json()["active_sessions"], 1)
+        self.assertEqual(c2.get("/api/auth/me").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(c1.get("/api/auth/me").status_code, status.HTTP_200_OK)
+
+        # Change password: wrong current rejected, identical rejected, valid rotates session
+        bad_pw_res = c1.post(
+            "/api/auth/change-password",
+            json={"current_password": "WrongPassword1!", "new_password": "NewSettingsPw2!"},
+        )
+        self.assertEqual(bad_pw_res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        same_pw_res = c1.post(
+            "/api/auth/change-password",
+            json={"current_password": "OldSettingsPw1!", "new_password": "OldSettingsPw1!"},
+        )
+        self.assertEqual(same_pw_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        ok_pw_res = c1.post(
+            "/api/auth/change-password",
+            json={"current_password": "OldSettingsPw1!", "new_password": "NewSettingsPw2!"},
+        )
+        self.assertEqual(ok_pw_res.status_code, status.HTTP_200_OK)
+        new_token = ok_pw_res.json()["access_token"]
+        self.assertNotEqual(new_token, token1)
+        self.assertNotIn("password_hash", ok_pw_res.text)
+
+        # Old bearer token is revoked; new bearer token works; old password fails; new password works
+        old_me = TestClient(app).get("/api/auth/me", headers={"Authorization": f"Bearer {token1}"})
+        self.assertEqual(old_me.status_code, status.HTTP_401_UNAUTHORIZED)
+        new_me = TestClient(app).get("/api/auth/me", headers={"Authorization": f"Bearer {new_token}"})
+        self.assertEqual(new_me.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            TestClient(app).post("/api/auth/login", json={"email": "settings.user@example.com", "password": "OldSettingsPw1!"}).status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(
+            TestClient(app).post("/api/auth/login", json={"email": "settings.user@example.com", "password": "NewSettingsPw2!"}).status_code,
+            status.HTTP_200_OK,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

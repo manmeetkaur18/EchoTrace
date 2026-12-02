@@ -8,59 +8,59 @@ router = APIRouter(prefix="/api/public", tags=["Public"])
 
 PUBLIC_PRODUCT_OVERVIEW: Dict[str, Any] = {
     "product_name": "EchoTrace",
-    "tagline": "Evidence-grounded multimedia transcription, sequential RAG search, and timestamped citations.",
+    "tagline": "Turn audio and video recordings into searchable transcripts and clear, verified answers.",
     "is_demo": True,
     "public_capabilities": {
         "supported_formats": ["MP4", "WebM", "MP3", "WAV", "M4A", "FLAC", "OGG"],
-        "supported_sources": ["Direct Media Upload", "YouTube / Video URLs", "Podcast RSS Feeds"],
+        "supported_sources": ["Direct Media Upload", "Video Links", "Podcast Feeds"],
         "pipeline_stages": 4,
-        "retrieval_mode": "Timestamp-Aligned Sequential RAG",
+        "retrieval_mode": "Timestamp-Aligned Q&A",
     },
     "features": [
         {
             "id": "transcription",
-            "title": "Timestamped Transcription",
-            "description": "Automatic audio extraction, multi-segment processing, and millisecond-aligned transcript indexing.",
+            "title": "Automatic Transcription",
+            "description": "Upload audio or video and get a clean, clickable transcript aligned with the exact time each word was spoken.",
         },
         {
             "id": "sequential-rag",
-            "title": "Contextual & Sequential AI Q&A",
-            "description": "Ask what happened before or right after key moments with grounded citations and abstention checks.",
+            "title": "Ask Questions & Get Proof",
+            "description": "Ask natural questions in plain English—including follow-ups like what was discussed before or after a topic—with clickable timestamps.",
         },
         {
             "id": "workspace",
-            "title": "Side-by-Side Research Workspace",
-            "description": "Watch media alongside synced transcripts, 10s skip controls, and persistent recording-specific Q&A history.",
+            "title": "All-in-One Review Workspace",
+            "description": "Play recordings side-by-side with synced transcripts, quick 10-second skips, and saved Q&A history for each recording.",
         },
         {
             "id": "isolation",
-            "title": "Private User Workspaces",
-            "description": "Recordings, transcripts, vector searches, and Q&A histories are strictly isolated per authenticated account.",
+            "title": "Your Private Workspace",
+            "description": "All recordings, transcripts, and conversations stay strictly private inside your personal account.",
         },
     ],
     "demo_recording": {
         "id": "demo-showcase-01",
         "is_demo": True,
-        "title": "Demo: Designing Reliable AI Search Pipelines (Sample Preview)",
+        "title": "Demo: Product Strategy Sync (Sample Preview)",
         "media_type": "video",
         "duration_label": "06:42",
         "sample_transcript": [
             {
                 "timestamp": "00:14",
-                "text": "Welcome everyone. Today we break down why naive vector search drops chronological context in long recordings.",
+                "text": "Welcome everyone. Today we are reviewing customer onboarding and how to help new users find answers inside long recordings.",
             },
             {
                 "timestamp": "00:48",
-                "text": "When we anchor transcript chunks with exact start and end timestamps, users can verify every AI claim directly in the player.",
+                "text": "When every sentence in a transcript links straight to the playback timeline, anyone can verify a quote in one click.",
             },
             {
                 "timestamp": "01:26",
-                "text": "Immediately after indexing embeddings, pairing adjacent segments lets the assistant answer follow-up sequence questions reliably.",
+                "text": "Right after reviewing transcripts, asking questions lets you jump directly to key decisions without rewatching the whole video.",
             },
         ],
         "sample_qa": {
-            "question": "Why does EchoTrace pair adjacent transcript chunks?",
-            "answer": "Pairing adjacent chronological segments allows the assistant to preserve sequence context right before and after matched topics while keeping citations verifiable.",
+            "question": "How do users verify answers inside a long recording?",
+            "answer": "Every answer links back to exact spoken moments in the recording so you can click a timestamp and play that exact section right away.",
             "cited_timestamps": ["00:48", "01:26"],
         },
     },

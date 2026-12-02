@@ -12,6 +12,9 @@
   --color-bg-surface:     #18181b;   /* zinc-900 — panels, cards */
   --color-bg-overlay:     #27272a;   /* zinc-800 — hover, popover */
   --color-bg-input:       #1c1c1f;
+  --color-bg-hover:       #1f1f23;
+  --color-hero-bg:        linear-gradient(180deg, rgba(99, 102, 241, 0.08) 0%, rgba(24, 24, 27, 0.72) 100%);
+  --color-btn-sec-hover:  #3f3f46;
 
   /* Borders */
   --color-border-subtle:  rgba(255, 255, 255, 0.07);
@@ -117,6 +120,54 @@
   --z-header:   300;
   --z-modal:    500;
   --z-toast:    600;
+}
+
+:root[data-theme="light"] {
+  --color-bg-base:        #f8fafc;
+  --color-bg-elevated:    #ffffff;
+  --color-bg-surface:     #ffffff;
+  --color-bg-overlay:     #f1f5f9;
+  --color-bg-input:       #f8fafc;
+  --color-bg-hover:       #f1f5f9;
+  --color-hero-bg:        linear-gradient(180deg, rgba(99, 102, 241, 0.08) 0%, #ffffff 100%);
+  --color-btn-sec-hover:  #e2e8f0;
+
+  --color-border-subtle:  rgba(15, 23, 42, 0.08);
+  --color-border-default: rgba(15, 23, 42, 0.13);
+  --color-border-strong:  rgba(15, 23, 42, 0.22);
+  --color-border-accent:  rgba(79, 70, 229, 0.35);
+
+  --color-text-primary:   #0f172a;
+  --color-text-secondary: #475569;
+  --color-text-muted:     #64748b;
+  --color-text-disabled:  #94a3b8;
+  --color-text-inverse:   #ffffff;
+
+  --color-accent:          #4f46e5;
+  --color-accent-hover:    #4338ca;
+  --color-accent-active:   #3730a3;
+  --color-accent-subtle:   rgba(79, 70, 229, 0.10);
+  --color-accent-border:   rgba(79, 70, 229, 0.28);
+  --color-accent-fg:       #4338ca;
+
+  --color-success:         #15803d;
+  --color-success-subtle:  rgba(22, 163, 74, 0.10);
+  --color-success-border:  rgba(22, 163, 74, 0.28);
+  --color-warning:         #b45309;
+  --color-warning-subtle:  rgba(217, 119, 6, 0.10);
+  --color-warning-border:  rgba(217, 119, 6, 0.28);
+  --color-danger:          #dc2626;
+  --color-danger-subtle:   rgba(220, 38, 38, 0.09);
+  --color-danger-border:   rgba(220, 38, 38, 0.26);
+  --color-info:            #1d4ed8;
+  --color-info-subtle:     rgba(37, 99, 235, 0.09);
+  --color-info-border:     rgba(37, 99, 235, 0.26);
+
+  --shadow-xs:  0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm:  0 2px 6px rgba(15, 23, 42, 0.07);
+  --shadow-md:  0 6px 16px rgba(15, 23, 42, 0.09);
+  --shadow-lg:  0 10px 28px rgba(15, 23, 42, 0.12);
+  --shadow-xl:  0 20px 44px rgba(15, 23, 42, 0.16);
 }
 
 /* ── Reduced Motion ──────────────────────────────────────── */

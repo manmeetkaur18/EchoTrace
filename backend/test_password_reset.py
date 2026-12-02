@@ -366,7 +366,7 @@ class TestEmailServiceResend(unittest.TestCase):
                 "ECHOTRACE_ENV": "development",
                 "RESEND_API_KEY": fake_key,
                 "EMAIL_FROM": "EchoTrace <onboarding@resend.dev>",
-                "FRONTEND_BASE_URL": "http://localhost:5173",
+                "FRONTEND_BASE_URL": "http://localhost:5174",
             },
             clear=False,
         ), patch("app.services.email_service.httpx.post", return_value=mock_resp) as mock_post:
@@ -389,14 +389,17 @@ class TestEmailServiceResend(unittest.TestCase):
         self.assertEqual(payload["from"], "EchoTrace <onboarding@resend.dev>")
         self.assertEqual(payload["to"], ["user@gmail.com"])
         self.assertEqual(payload["subject"], "Reset your EchoTrace password")
-        self.assertIn(f"http://localhost:5173/reset-password?token={raw_tok}", payload["html"])
-        self.assertIn(f"http://localhost:5173/reset-password?token={raw_tok}", payload["text"])
+        self.assertIn(f"http://localhost:5174/reset-password?token={raw_tok}", payload["html"])
+        self.assertIn(f"http://localhost:5174/reset-password?token={raw_tok}", payload["text"])
 
         joined = "\n".join(logs.output)
         self.assertIn("provider=resend", joined)
         self.assertIn("resend_api_key_configured=yes", joined)
         self.assertIn("email_from_configured=yes", joined)
+        self.assertIn("recipient_domain=gmail.com", joined)
+        self.assertIn("delivery succeeded via Resend", joined)
         self.assertIn("status=200", joined)
+        self.assertNotIn("user@gmail.com", joined)
         self.assertNotIn(raw_tok, joined)
         self.assertNotIn(fake_key, joined)
 

@@ -468,8 +468,9 @@ export default function AIChatPanel({ activeRecordingId, onSeek }) {
                                     color: 'var(--color-text-disabled)',
                                     marginLeft: 'auto',
                                   }}
+                                  title="How closely this excerpt matches your question"
                                 >
-                                  {matchPct}% similarity
+                                  {matchPct}% match
                                 </span>
                               )}
                             </div>
@@ -535,7 +536,7 @@ export default function AIChatPanel({ activeRecordingId, onSeek }) {
         title="Clear Q&A History"
         message="Are you sure you want to delete all saved questions and answers for this recording? The recording, transcript, and timestamps will not be affected."
         confirmLabel={isClearing ? 'Clearing…' : 'Clear History'}
-        confirmVariant="danger"
+        confirmVariant="btn-danger"
         onConfirm={handleClearHistory}
         onCancel={() => {
           if (!isClearing) setShowClearConfirm(false);

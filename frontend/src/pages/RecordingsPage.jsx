@@ -104,7 +104,7 @@ export default function RecordingsPage({
               type="text"
               className="input"
               style={{ paddingLeft: 36 }}
-              placeholder="Filter by filename or ID…"
+              placeholder="Search recordings by name…"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               aria-label="Search recordings"
@@ -176,8 +176,8 @@ export default function RecordingsPage({
             </div>
 
             {/* Upload Button */}
-            <button className="btn btn-primary" onClick={onOpenUpload}>
-              <Upload size={14} /> Upload
+            <button className="btn btn-primary" onClick={onOpenUpload} title="Upload a file or add a link">
+              <Upload size={14} /> Add Recording
             </button>
           </div>
         </div>

@@ -53,9 +53,9 @@ export default function SearchPage({ recordings }) {
       <div className="alert alert-info">
         <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} />
         <div className="alert-body">
-          <p className="alert-title">Recording-Scoped Semantic Search</p>
+          <p className="alert-title">Search &amp; Ask Inside a Recording</p>
           <p className="alert-message">
-            EchoTrace performs dense vector search in ChromaDB and evidence-grounded RAG scoped to a specific recording. Select a recording below to query its transcript and retrieve cited excerpts with timestamps.
+            Choose a ready recording below to ask questions and get answers backed by exact quotes and clickable timestamps.
           </p>
         </div>
       </div>
@@ -63,8 +63,8 @@ export default function SearchPage({ recordings }) {
       {readyRecordings.length === 0 ? (
         <EmptyState
           icon={<Search size={28} />}
-          title="No ready recordings available to search"
-          description="Upload and process an audio or video file first. Once indexed in ChromaDB, you can search and ask questions here."
+          title="No ready recordings to search yet"
+          description="Add an audio or video recording first. As soon as processing finishes, you can search its transcript and ask questions here."
         >
           <button className="btn btn-primary" onClick={() => navigate('/recordings')}>
             Go to Recordings
@@ -89,7 +89,7 @@ export default function SearchPage({ recordings }) {
               </div>
               <div>
                 <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                  Target Recording
+                  Recording
                 </p>
                 <select
                   className="input"
@@ -106,7 +106,7 @@ export default function SearchPage({ recordings }) {
                 >
                   {readyRecordings.map(r => (
                     <option key={r.recording_id} value={r.recording_id}>
-                      {r.original_filename} ({r.chunk_count || 0} chunks)
+                      {r.original_filename} ({r.chunk_count || 0} sections)
                     </option>
                   ))}
                 </select>

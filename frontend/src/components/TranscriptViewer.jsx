@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { FileText, Loader2, LocateFixed } from 'lucide-react';
 import EmptyState from './EmptyState';
+import { getTranscriptAutoFollowPreference } from '../utils/preferences';
 
 function formatTime(seconds) {
   if (seconds == null || isNaN(seconds)) return '0:00';
@@ -12,11 +13,12 @@ function formatTime(seconds) {
 }
 
 export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoading }) {
+  const autoFollowEnabled = getTranscriptAutoFollowPreference();
   const scrollContainerRef = useRef(null);
   const activeRef = useRef(null);
   const isProgrammaticScrollRef = useRef(false);
   const manualPauseUntilRef = useRef(0);
-  const [followPaused, setFollowPaused] = useState(false);
+  const [followPaused, setFollowPaused] = useState(!autoFollowEnabled);
 
   // Find the active chunk by current playback time
   const activeIndex = chunks.findIndex((chunk, i) => {
@@ -50,9 +52,10 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
   // Auto-scroll strictly within transcript container when user is not manually reading elsewhere
   useEffect(() => {
     if (activeIndex < 0) return;
+    if (!autoFollowEnabled || followPaused) return;
     if (Date.now() < manualPauseUntilRef.current) return;
     scrollActiveIntoContainer('smooth');
-  }, [activeIndex, scrollActiveIntoContainer]);
+  }, [activeIndex, autoFollowEnabled, followPaused, scrollActiveIntoContainer]);
 
   const handleManualScroll = () => {
     if (isProgrammaticScrollRef.current) return;
@@ -88,7 +91,7 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
           )}
           {chunks.length > 0 && (
             <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-              {chunks.length} segments
+              {chunks.length} sections
             </span>
           )}
         </div>

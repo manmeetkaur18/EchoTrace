@@ -20,12 +20,16 @@ from app.services.auth_service import (
     EmailAlreadyExistsError,
     InvalidCredentialsError,
     InvalidResetTokenError,
+    change_user_password,
     create_password_reset_token,
+    get_active_session_count,
     login_user,
     normalize_email,
     reset_password_with_token,
+    revoke_other_sessions,
     revoke_session_token,
     signup_user,
+    update_user_profile,
     verify_password_reset_token,
 )
 from app.services.email_service import send_password_reset_email
@@ -83,6 +87,25 @@ class ResetPasswordRequest(BaseModel):
 class ResetPasswordResponse(BaseModel):
     success: bool
     message: str
+
+
+class UpdateProfileRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=80)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class SessionSummaryResponse(BaseModel):
+    active_sessions: int
+
+
+class LogoutOthersResponse(BaseModel):
+    success: bool
+    revoked_count: int
+    active_sessions: int
 
 
 _GENERIC_FORGOT_PASSWORD_MSG = (
@@ -205,6 +228,101 @@ def me_endpoint(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> UserProfileResponse:
     return UserProfileResponse(**current_user)
+
+
+@router.patch(
+    "/me",
+    response_model=UserProfileResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update currently authenticated user profile name",
+)
+def update_me_endpoint(
+    payload: UpdateProfileRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> UserProfileResponse:
+    try:
+        updated = update_user_profile(user_id=current_user["id"], name=payload.name)
+        return UserProfileResponse(**updated)
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+    except InvalidCredentialsError as err:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(err),
+        )
+
+
+@router.post(
+    "/change-password",
+    response_model=AuthSessionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Change authenticated user's password and refresh session",
+)
+def change_password_endpoint(
+    payload: ChangePasswordRequest,
+    response: Response,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> AuthSessionResponse:
+    if payload.current_password == payload.new_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password must be different from your current password.",
+        )
+    try:
+        session = change_user_password(
+            user_id=current_user["id"],
+            current_password=payload.current_password,
+            new_password=payload.new_password,
+        )
+    except InvalidCredentialsError as err:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(err),
+        )
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(val_err),
+        )
+
+    _set_session_cookie(response, session["access_token"])
+    return AuthSessionResponse(**session)
+
+
+@router.get(
+    "/sessions/summary",
+    response_model=SessionSummaryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Return active session count for the authenticated user",
+)
+def session_summary_endpoint(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> SessionSummaryResponse:
+    count = get_active_session_count(current_user["id"])
+    return SessionSummaryResponse(active_sessions=count)
+
+
+@router.post(
+    "/logout-other-sessions",
+    response_model=LogoutOthersResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Sign out all other active sessions except the current one",
+)
+def logout_other_sessions_endpoint(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> LogoutOthersResponse:
+    token = extract_session_token(request)
+    revoked = revoke_other_sessions(current_user["id"], token)
+    remaining = get_active_session_count(current_user["id"])
+    return LogoutOthersResponse(
+        success=True,
+        revoked_count=revoked,
+        active_sessions=remaining,
+    )
 
 
 def _safe_deliver_reset_email(

@@ -32,13 +32,13 @@ const STATUS_CONFIG = {
 };
 
 export const STAGE_LABELS = {
-  validating_url: 'Validating URL…',
-  fetching_metadata: 'Fetching metadata…',
-  downloading_media: 'Downloading media…',
-  extracting_audio: 'Extracting audio…',
-  transcribing: 'Transcribing…',
-  generating_embeddings: 'Generating embeddings…',
-  indexing: 'Indexing chunks…',
+  validating_url: 'Checking link…',
+  fetching_metadata: 'Reading details…',
+  downloading_media: 'Downloading…',
+  extracting_audio: 'Preparing audio…',
+  transcribing: 'Creating transcript…',
+  generating_embeddings: 'Preparing search…',
+  indexing: 'Finishing up…',
   ready: 'Ready',
   failed: 'Failed',
 };

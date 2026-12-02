@@ -40,8 +40,8 @@ def is_production_env() -> bool:
 
 
 def get_frontend_base_url() -> str:
-    raw = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173").strip()
-    return (raw or "http://localhost:5173").rstrip("/")
+    raw = os.getenv("FRONTEND_BASE_URL", "http://localhost:5174").strip()
+    return (raw or "http://localhost:5174").rstrip("/")
 
 
 def build_reset_link(raw_token: str) -> str:
@@ -237,14 +237,16 @@ def send_password_reset_email(
     smtp_host = os.getenv("SMTP_HOST", "").strip()
     sender_env = os.getenv("EMAIL_FROM", "").strip()
     frontend_base = get_frontend_base_url()
+    recipient_domain = _extract_email_domain(to_email) or "unknown"
 
     provider = "resend" if resend_key else ("smtp" if smtp_host else "none")
     logger.info(
         "Preparing password reset email delivery (provider=%s, resend_api_key_configured=%s, "
-        "email_from_configured=%s, frontend_base_url=%s).",
+        "email_from_configured=%s, recipient_domain=%s, frontend_base_url=%s).",
         provider,
         "yes" if bool(resend_key) else "no",
         "yes" if bool(sender_env) else "no",
+        recipient_domain,
         frontend_base,
     )
 
@@ -266,9 +268,10 @@ def send_password_reset_email(
             sender=sender,
         )
         logger.info(
-            "Password reset email accepted by Resend (status=%s, sender=%s).",
+            "Password reset email delivery succeeded via Resend (status=%s, sender=%s, recipient_domain=%s).",
             resend_result.get("status_code"),
             sender,
+            recipient_domain,
         )
         return {
             "sent": True,
@@ -287,7 +290,11 @@ def send_password_reset_email(
             text_body=content["text"],
             sender=sender,
         )
-        logger.info("Password reset email accepted by SMTP (sender=%s).", sender)
+        logger.info(
+            "Password reset email delivery succeeded via SMTP (sender=%s, recipient_domain=%s).",
+            sender,
+            recipient_domain,
+        )
         return {"sent": True, "provider": "smtp", "dev_reset_url": None}
 
     if is_production_env():

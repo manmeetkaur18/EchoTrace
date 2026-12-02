@@ -11,11 +11,16 @@ import RecordingsPage from './pages/RecordingsPage';
 import RecordingWorkspacePage from './pages/RecordingWorkspacePage';
 import SearchPage from './pages/SearchPage';
 import SettingsPage from './pages/SettingsPage';
+
+const DiagnosticsPage = import.meta.env.DEV
+  ? React.lazy(() => import('./pages/DiagnosticsPage'))
+  : null;
 import UploadDialog from './components/UploadDialog';
 import AuthDialog from './components/AuthDialog';
 import ConfirmDialog from './components/ConfirmDialog';
 import PrivateRouteGate from './components/PrivateRouteGate';
 import { ToastProvider, useToast } from './contexts/ToastContext';
+import { applyThemePreference, subscribeSystemThemeChange } from './utils/preferences';
 import {
   checkBackendHealth,
   fetchPublicOverview,
@@ -40,14 +45,15 @@ function AppContent() {
   const [recordings, setRecordings] = useState([]);
   const [activeRecordingId, setActiveRecordingId] = useState(null);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [uploadInitialTab, setUploadInitialTab] = useState('file');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   // Auth modal state (triggered when unauthenticated visitors click Upload / private actions)
   const [authDialog, setAuthDialog] = useState({
     open: false,
     mode: 'login',
-    promptMessage: 'Sign in to upload and analyze your videos.',
-    pendingUpload: false,
+    promptMessage: 'Sign in to add and search your own recordings.',
+    pendingUploadTab: null,
   });
 
   // Deletion modal state
@@ -110,27 +116,42 @@ function AppContent() {
     return () => clearInterval(interval);
   }, [user, refreshRecordings]);
 
+  // Keep system theme synced when user selects 'system' appearance
+  useEffect(() => {
+    applyThemePreference();
+    return subscribeSystemThemeChange();
+  }, []);
+
   // Gate upload actions behind auth
-  const handleRequestUpload = useCallback(() => {
+  const handleRequestUpload = useCallback((preferredTab = 'file') => {
+    const cleanTab = preferredTab === 'url' ? 'url' : 'file';
     if (!user) {
       setAuthDialog({
         open: true,
         mode: 'login',
-        promptMessage: 'Sign in to upload and analyze your videos.',
-        pendingUpload: true,
+        promptMessage:
+          cleanTab === 'url'
+            ? 'Sign in to import a recording from a supported link.'
+            : 'Sign in to upload your audio or video files.',
+        pendingUploadTab: cleanTab,
       });
       return;
     }
+    setUploadInitialTab(cleanTab);
     setIsUploadOpen(true);
   }, [user]);
 
   const handleAuthSuccess = useCallback(
-    async (authedUser, shouldOpenUpload = false) => {
+    async (authedUser, pendingUpload = false) => {
       setUser(authedUser);
-      setAuthDialog((prev) => ({ ...prev, open: false, pendingUpload: false }));
+      setAuthDialog((prev) => ({ ...prev, open: false, pendingUploadTab: null }));
       await refreshRecordings(authedUser);
       addToast(`Signed in as ${authedUser.name}`, 'success');
-      if (shouldOpenUpload) {
+      if (pendingUpload === 'file' || pendingUpload === 'url') {
+        setUploadInitialTab(pendingUpload);
+        setIsUploadOpen(true);
+      } else if (pendingUpload === true) {
+        setUploadInitialTab('file');
         setIsUploadOpen(true);
       }
     },
@@ -199,7 +220,7 @@ function AppContent() {
   const handleRetryRecording = async (recordingId) => {
     try {
       await retryRecording(recordingId);
-      addToast('Retrying URL ingestion…', 'info');
+      addToast('Retrying link import…', 'info');
       await refreshRecordings(user);
     } catch (err) {
       addToast(err.message || 'Failed to retry recording', 'error');
@@ -216,8 +237,9 @@ function AppContent() {
     if (path === '/reset-password') return 'Reset Password';
     if (path === '/recordings') return 'My Recordings';
     if (path.startsWith('/recordings/')) return 'Recording Workspace';
-    if (path === '/search') return 'AI Search & Retrieval';
-    if (path === '/settings') return 'Settings & Architecture';
+    if (path === '/search') return 'Search & Q&A';
+    if (path === '/settings') return 'Settings';
+    if (path === '/diagnostics') return 'System Diagnostics';
     return 'EchoTrace';
   };
 
@@ -288,11 +310,11 @@ function AppContent() {
                 >
                   <User size={12} /> {user.name}
                 </span>
-                <button className="btn btn-primary btn-sm" onClick={handleRequestUpload}>
-                  <Upload size={14} /> Upload Media
+                <button className="btn btn-primary btn-sm" onClick={() => handleRequestUpload('file')} title="Upload an audio or video file or add a link">
+                  <Upload size={14} /> Add Recording
                 </button>
-                <button className="btn btn-ghost btn-sm" onClick={handleLogout} aria-label="Log out">
-                  <LogOut size={14} /> Logout
+                <button className="btn btn-ghost btn-sm" onClick={handleLogout} aria-label="Sign out" title="Sign out of EchoTrace">
+                  <LogOut size={14} /> Sign Out
                 </button>
               </div>
             ) : (
@@ -303,8 +325,8 @@ function AppContent() {
                 <button className="btn btn-secondary btn-sm" onClick={() => navigate('/signup')}>
                   <UserPlus size={14} /> Sign Up
                 </button>
-                <button className="btn btn-primary btn-sm" onClick={handleRequestUpload}>
-                  <Upload size={14} /> Upload Media
+                <button className="btn btn-primary btn-sm" onClick={() => handleRequestUpload('file')} title="Sign in to add your first recording">
+                  <Upload size={14} /> Add Recording
                 </button>
               </div>
             )
@@ -403,10 +425,36 @@ function AppContent() {
             path="/settings"
             element={renderPrivateElement(
               <SettingsPage
-                isBackendOnline={isBackendOnline}
-                onRefreshHealth={setIsBackendOnline}
+                user={user}
+                recordings={recordings}
+                onUserUpdate={setUser}
+                onDeleteRecording={requestDeleteRecording}
+                onLogout={handleLogout}
               />
             )}
+          />
+          <Route
+            path="/diagnostics"
+            element={
+              import.meta.env.DEV && DiagnosticsPage ? (
+                renderPrivateElement(
+                  <React.Suspense
+                    fallback={
+                      <div className="page-content" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 240 }}>
+                        <Loader2 size={22} style={{ animation: 'spin 1s linear infinite', color: 'var(--color-accent)' }} />
+                      </div>
+                    }
+                  >
+                    <DiagnosticsPage
+                      isBackendOnline={isBackendOnline}
+                      onRefreshHealth={setIsBackendOnline}
+                    />
+                  </React.Suspense>
+                )
+              ) : (
+                <Navigate to="/settings" replace />
+              )
+            }
           />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
@@ -415,6 +463,7 @@ function AppContent() {
       {/* Upload Dialog Modal (only open when authenticated) */}
       <UploadDialog
         open={Boolean(user) && isUploadOpen}
+        initialTab={uploadInitialTab}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={handleUploadSuccess}
       />
@@ -424,15 +473,15 @@ function AppContent() {
         open={authDialog.open}
         initialMode={authDialog.mode}
         promptMessage={authDialog.promptMessage}
-        onClose={() => setAuthDialog((prev) => ({ ...prev, open: false, pendingUpload: false }))}
-        onSuccess={(authedUser) => handleAuthSuccess(authedUser, authDialog.pendingUpload)}
+        onClose={() => setAuthDialog((prev) => ({ ...prev, open: false, pendingUploadTab: null }))}
+        onSuccess={(authedUser) => handleAuthSuccess(authedUser, authDialog.pendingUploadTab)}
       />
 
       {/* Deletion Confirmation Dialog */}
       <ConfirmDialog
         open={Boolean(deleteTargetId)}
         title="Delete Recording"
-        message={`Are you sure you want to delete "${targetRecordingForDelete?.original_filename || 'this recording'}"? This will permanently delete the audio/video file, metadata, and all indexed vector chunks from ChromaDB.`}
+        message={`Are you sure you want to delete "${targetRecordingForDelete?.original_filename || 'this recording'}"? This will permanently delete the file, its transcript, and all saved questions and answers.`}
         confirmLabel={isDeleting ? 'Deleting…' : 'Delete Recording'}
         confirmVariant="btn-danger"
         onConfirm={handleConfirmDelete}

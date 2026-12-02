@@ -29,10 +29,8 @@ export default function FeaturesPage({ publicOverview, user, onRequestUpload }) 
     <div className="page-content" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-6)' }}>
       {/* Hero */}
       <div
-        className="card"
+        className="hero-card"
         style={{
-          padding: 'var(--space-6)',
-          background: 'linear-gradient(180deg, rgba(99, 102, 241, 0.08) 0%, rgba(24, 24, 27, 0.6) 100%)',
           display: 'flex',
           flexDirection: 'column',
           gap: 'var(--space-3)',
@@ -40,22 +38,22 @@ export default function FeaturesPage({ publicOverview, user, onRequestUpload }) 
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
           <span className="badge badge-ready" style={{ fontSize: '11px' }}>
-            <Sparkles size={11} /> Platform Capabilities
+            <Sparkles size={11} /> How EchoTrace Helps You
           </span>
         </div>
         <h2 style={{ fontSize: 'var(--text-2xl)', fontWeight: 'var(--weight-bold)' }}>
-          Built for Evidence-Grounded Video &amp; Audio Research
+          Find What Was Said, Check the Exact Moment, Move Faster
         </h2>
         <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', maxWidth: 680, lineHeight: 'var(--leading-relaxed)' }}>
           {publicOverview?.tagline ||
-            'Upload local recordings or import supported URLs to transcribe with timestamps, run sequential RAG search, and verify every answer against the original playback timeline.'}
+            'Upload audio or video or paste a supported link to turn hours of recordings into searchable transcripts and timestamped answers.'}
         </p>
         <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap', marginTop: 'var(--space-1)' }}>
-          <button className="btn btn-primary" onClick={onRequestUpload}>
-            <Upload size={14} /> {user ? 'Upload Media' : 'Sign In to Upload'}
+          <button className="btn btn-primary" onClick={() => onRequestUpload?.('file')}>
+            <Upload size={14} /> {user ? 'Add Recording' : 'Sign In to Get Started'}
           </button>
           <button className="btn btn-secondary" onClick={() => navigate('/')}>
-            Explore Dashboard <ArrowRight size={13} />
+            Back to Dashboard <ArrowRight size={13} />
           </button>
         </div>
       </div>
@@ -98,11 +96,14 @@ export default function FeaturesPage({ publicOverview, user, onRequestUpload }) 
         })}
       </div>
 
-      {/* Supported Formats & Sources */}
+      {/* What you can upload & import */}
       <div className="card" style={{ padding: 'var(--space-5)', display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
         <h3 style={{ fontSize: 'var(--text-md)', fontWeight: 'var(--weight-semibold)' }}>
-          Supported Media &amp; Ingestion Architecture
+          What You Can Add
         </h3>
+        <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
+          Upload common audio and video files directly or paste a supported public link.
+        </p>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)' }}>
           {(capabilities.supported_formats || ['MP4', 'WebM', 'MP3', 'WAV', 'M4A']).map((fmt) => (
             <span key={fmt} className="badge" style={{ fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
