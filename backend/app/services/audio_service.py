@@ -1,5 +1,7 @@
 import logging
 import math
+import re
+import shutil
 from pathlib import Path
 import subprocess
 from typing import List, Optional, Tuple, Union
@@ -9,6 +11,49 @@ from app.services.registry_service import resolve_data_dir
 
 # Configure module logger for server-side troubleshooting
 logger = logging.getLogger(__name__)
+
+_FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def resolve_ffmpeg_executable() -> str:
+    """
+    Return system 'ffmpeg' when available on PATH, else fall back to the
+    bundled imageio-ffmpeg static binary when installed (useful in Python-only PaaS runtimes).
+    """
+    if shutil.which("ffmpeg"):
+        return "ffmpeg"
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:
+        pass
+    return "ffmpeg"
+
+
+def _get_duration_via_ffmpeg(input_path: Path) -> float:
+    """Fallback duration parser using ffmpeg -i when system ffprobe is unavailable."""
+    ffmpeg_bin = resolve_ffmpeg_executable()
+    result = subprocess.run(
+        [ffmpeg_bin, "-i", str(input_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+        shell=False,
+        timeout=FFPROBE_TIMEOUT_SECONDS,
+    )
+    match = _FFMPEG_DURATION_RE.search(result.stderr or "")
+    if not match:
+        raise ValueError(f"Could not extract duration from '{input_path.name}'. Corrupt or unsupported media.")
+    hours, minutes, seconds = match.groups()
+    duration = int(hours) * 3600.0 + int(minutes) * 60.0 + float(seconds)
+    if not math.isfinite(duration) or duration <= 0.0:
+        raise ValueError(
+            f"Invalid duration ({duration}) parsed for '{input_path.name}'. Duration must be a positive finite number."
+        )
+    return duration
 
 # ---------------------------------------------------------
 # Configuration & Directory Resolution
@@ -90,10 +135,20 @@ def get_media_duration(file_path: Union[str, Path]) -> float:
             timeout=FFPROBE_TIMEOUT_SECONDS,
         )
     except FileNotFoundError as exc:
-        logger.error("FFprobe executable not found in system PATH.")
-        raise RuntimeError(
-            "Media processing failed: FFprobe is not installed or not available in the server PATH."
-        ) from exc
+        try:
+            return _get_duration_via_ffmpeg(input_path)
+        except FileNotFoundError:
+            logger.error("FFprobe executable not found in system PATH.")
+            raise RuntimeError(
+                "Media processing failed: FFprobe is not installed or not available in the server PATH."
+            ) from exc
+        except (ValueError, RuntimeError):
+            raise
+        except Exception:
+            logger.error("FFprobe executable not found in system PATH.")
+            raise RuntimeError(
+                "Media processing failed: FFprobe is not installed or not available in the server PATH."
+            ) from exc
     except subprocess.TimeoutExpired as exc:
         logger.error("FFprobe duration probe timed out after %ds on '%s'.", FFPROBE_TIMEOUT_SECONDS, input_path.name)
         raise TimeoutError(
@@ -255,7 +310,7 @@ def split_audio_into_segments(
             # -ss before -i enables fast sample-accurate seeking
             # Output normalized to: WAV, PCM 16-bit, 16 kHz, Mono
             cmd = [
-                "ffmpeg",
+                resolve_ffmpeg_executable(),
                 "-y",
                 "-ss", f"{current_start:.3f}",
                 "-t", f"{seg_length:.3f}",
@@ -441,7 +496,7 @@ def extract_audio_from_video(video_path: Union[str, Path]) -> str:
 
     # 4. Construct FFmpeg command arguments as a list (avoiding shell=True for security)
     cmd = [
-        "ffmpeg",
+        resolve_ffmpeg_executable(),
         "-y",                   # Overwrite existing output file without prompting
         "-i", str(input_path),  # Input video path
         "-vn",                  # Ignore/disable video stream (audio only)

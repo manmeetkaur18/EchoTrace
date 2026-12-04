@@ -257,9 +257,12 @@ def normalize_downloaded_media(
 
     with tempfile.TemporaryDirectory(prefix=f"echotrace_norm_{recording_id}_") as norm_tmp:
         tmp_out = Path(norm_tmp) / f"{recording_id}{target_ext}"
+        from app.services.audio_service import resolve_ffmpeg_executable
+
+        ffmpeg_bin = resolve_ffmpeg_executable()
         if has_video:
             cmd = [
-                "ffmpeg", "-y",
+                ffmpeg_bin, "-y",
                 "-i", str(source_path),
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
                 "-c:a", "aac", "-b:a", "128k",
@@ -268,7 +271,7 @@ def normalize_downloaded_media(
             ]
         else:
             cmd = [
-                "ffmpeg", "-y",
+                ffmpeg_bin, "-y",
                 "-i", str(source_path),
                 "-vn",
                 "-c:a", "aac", "-b:a", "128k",

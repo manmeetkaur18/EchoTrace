@@ -302,20 +302,15 @@ export async function resetPasswordWithToken(token, newPassword) {
   return await res.json();
 }
 
-/**
- * Uploads an audio or video file via streaming multipart XHR with real progress updates.
- * Never buffers the entire file payload manually in JS memory beyond browser FormData streaming.
- */
-export function uploadMediaFile(file, { onProgress, signal } = {}) {
-  return new Promise((resolve, reject) => {
-    const formData = new FormData();
-    formData.append('file', file);
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 20 * 1024 * 1024; // 20 MB
+const UPLOAD_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB per HTTP request (safely below proxy/CDN limits)
 
-    const url = `${API_BASE_URL}/media/upload?async_process=true`;
+function _sendFormDataXhr({ url, formData, onProgressBytes, signal }) {
+  return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
     xhr.withCredentials = true;
-    xhr.timeout = 0; // Allow large multi-hundred-MB local uploads to complete
+    xhr.timeout = 0;
 
     const token = getStoredAuthToken();
     if (token) {
@@ -343,10 +338,8 @@ export function uploadMediaFile(file, { onProgress, signal } = {}) {
     }
 
     xhr.upload.onprogress = (event) => {
-      if (!onProgress) return;
-      if (event.lengthComputable && event.total > 0) {
-        const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
-        onProgress({ loaded: event.loaded, total: event.total, percent });
+      if (onProgressBytes && event.lengthComputable) {
+        onProgressBytes(event.loaded, event.total);
       }
     };
 
@@ -358,7 +351,6 @@ export function uploadMediaFile(file, { onProgress, signal } = {}) {
       } catch (_) {}
 
       if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
         resolve(payload || {});
         return;
       }
@@ -372,7 +364,7 @@ export function uploadMediaFile(file, { onProgress, signal } = {}) {
         setStoredAuthToken('');
         message = 'Your session expired. Please sign in again and retry the upload.';
       } else if (xhr.status >= 500) {
-        message = `Upload failed on server (HTTP ${xhr.status}). Please check backend logs.`;
+        message = `Upload failed on server (HTTP ${xhr.status}). Please try again.`;
       }
 
       const err = new Error(message);
@@ -405,6 +397,132 @@ export function uploadMediaFile(file, { onProgress, signal } = {}) {
 
     xhr.send(formData);
   });
+}
+
+/**
+ * Uploads an audio or video file with real progress updates.
+ * Automatically uses 8 MB chunked uploads for files > 20 MB so multi-hundred-MB
+ * long videos (e.g. 37+ mins) upload reliably across proxies/CDNs without timeouts.
+ */
+export async function uploadMediaFile(file, { onProgress, signal } = {}) {
+  if (!file) {
+    throw new Error('Please select a file to upload.');
+  }
+
+  if (file.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+    const formData = new FormData();
+    formData.append('file', file);
+    const result = await _sendFormDataXhr({
+      url: `${API_BASE_URL}/media/upload?async_process=true`,
+      formData,
+      signal,
+      onProgressBytes: (loaded, total) => {
+        if (!onProgress) return;
+        const effectiveTotal = total > 0 ? total : file.size;
+        const percent = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : 0;
+        onProgress({ loaded: Math.min(loaded, file.size), total: file.size, percent });
+      },
+    });
+    onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+    return result;
+  }
+
+  // Multi-part chunked upload for large files (> 20 MB)
+  const initRes = await authFetch(`${API_BASE_URL}/media/upload/init`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: file.name,
+      file_size: file.size,
+      chunk_size: UPLOAD_CHUNK_SIZE_BYTES,
+    }),
+    signal,
+  });
+  if (!initRes.ok) {
+    throw await parseApiError(initRes, 'Failed to start chunked upload');
+  }
+
+  const { upload_id: uploadId, chunk_size: chunkSize, total_chunks: totalChunks } = await initRes.json();
+
+  const cleanupRemoteChunks = () => {
+    authFetch(`${API_BASE_URL}/media/upload/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  };
+
+  try {
+    let uploadedBeforeChunk = 0;
+    for (let idx = 0; idx < totalChunks; idx++) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Upload cancelled.');
+        abortErr.isAborted = true;
+        throw abortErr;
+      }
+
+      const start = idx * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
+      const blob = file.slice(start, end);
+      const chunkBytes = end - start;
+
+      let attempt = 0;
+      while (true) {
+        try {
+          const formData = new FormData();
+          formData.append('upload_id', uploadId);
+          formData.append('chunk_index', String(idx));
+          formData.append('file', blob, `${file.name}.part${idx}`);
+
+          await _sendFormDataXhr({
+            url: `${API_BASE_URL}/media/upload/chunk`,
+            formData,
+            signal,
+            onProgressBytes: (loaded, total) => {
+              if (!onProgress) return;
+              const chunkLoaded = total > 0 ? Math.round((loaded / total) * chunkBytes) : loaded;
+              const overallLoaded = Math.min(file.size, uploadedBeforeChunk + chunkLoaded);
+              const percent = Math.min(99, Math.round((overallLoaded / file.size) * 100));
+              onProgress({ loaded: overallLoaded, total: file.size, percent });
+            },
+          });
+          break;
+        } catch (chunkErr) {
+          const retryable =
+            !chunkErr?.isAborted &&
+            (chunkErr?.isNetworkError || (chunkErr?.status >= 502 && chunkErr?.status <= 524));
+          if (retryable && attempt < 2) {
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, 1000 * attempt));
+            continue;
+          }
+          throw chunkErr;
+        }
+      }
+
+      uploadedBeforeChunk += chunkBytes;
+      onProgress?.({
+        loaded: uploadedBeforeChunk,
+        total: file.size,
+        percent: Math.min(99, Math.round((uploadedBeforeChunk / file.size) * 100)),
+      });
+    }
+
+    const completeRes = await authFetch(`${API_BASE_URL}/media/upload/complete?async_process=true`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ upload_id: uploadId }),
+      signal,
+    });
+    if (!completeRes.ok) {
+      throw await parseApiError(completeRes, 'Failed to finalize uploaded file');
+    }
+
+    const finalPayload = await completeRes.json();
+    onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+    return finalPayload;
+  } catch (err) {
+    cleanupRemoteChunks();
+    throw err;
+  }
 }
 
 /**

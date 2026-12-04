@@ -1,7 +1,7 @@
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -11,14 +11,18 @@ from app.services.auth_service import create_stream_token, verify_stream_token
 
 from app.services.media_service import (
     ALLOWED_EXTENSIONS,
+    abort_chunked_upload,
     delete_recording_data,
+    finalize_chunked_upload,
     find_recording_by_source_url,
     get_media_file_path,
     get_recording_meta,
     get_recording_transcript_chunks,
+    init_chunked_upload,
     list_recordings_meta,
     normalize_uploaded_media,
     sanitize_error_message,
+    save_upload_chunk,
     save_uploaded_media,
     upsert_recording_meta,
     validate_recording_id,
@@ -109,6 +113,16 @@ class UrlIngestRequest(BaseModel):
 class UrlPreviewRequest(BaseModel):
     url: str
     requested_episode: Optional[str] = None
+
+
+class ChunkedUploadInitRequest(BaseModel):
+    filename: str
+    file_size: int = Field(..., ge=0)
+    chunk_size: Optional[int] = Field(default=None, ge=262144)
+
+
+class ChunkedUploadCompleteRequest(BaseModel):
+    upload_id: str
 
 
 class UrlPreviewResponse(BaseModel):
@@ -289,6 +303,101 @@ async def upload_media(
         status=current_status,
         stream_token=create_stream_token(current_user["id"], recording_id),
     )
+
+
+@router.post(
+    "/upload/init",
+    status_code=status.HTTP_200_OK,
+    summary="Initialize a multi-part chunked media upload session",
+)
+async def init_chunked_upload_endpoint(
+    payload: ChunkedUploadInitRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return init_chunked_upload(
+        user_id=current_user["id"],
+        filename=payload.filename,
+        file_size=payload.file_size,
+        chunk_size=payload.chunk_size,
+    )
+
+
+@router.post(
+    "/upload/chunk",
+    status_code=status.HTTP_200_OK,
+    summary="Upload a single chunk of a chunked media upload",
+)
+async def upload_chunk_endpoint(
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    file: UploadFile = File(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return await save_upload_chunk(
+        user_id=current_user["id"],
+        upload_id=upload_id,
+        chunk_index=chunk_index,
+        chunk_file=file,
+    )
+
+
+@router.post(
+    "/upload/complete",
+    response_model=MediaUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Assemble chunked media upload and trigger ingestion pipeline",
+)
+async def complete_chunked_upload_endpoint(
+    payload: ChunkedUploadCompleteRequest,
+    background_tasks: BackgroundTasks,
+    async_process: bool = Query(True, description="Process ingestion asynchronously in background."),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> MediaUploadResponse:
+    saved_media = await run_in_threadpool(finalize_chunked_upload, current_user["id"], payload.upload_id)
+    recording_id = Path(saved_media["saved_filename"]).stem
+
+    upsert_recording_meta(
+        recording_id=recording_id,
+        original_filename=saved_media["original_filename"],
+        saved_filename=saved_media["saved_filename"],
+        media_type=saved_media["media_type"],
+        file_size=saved_media["file_size"],
+        status="processing",
+        owner_user_id=current_user["id"],
+    )
+
+    if async_process:
+        background_tasks.add_task(run_ingestion_background, recording_id, saved_media["file_path"])
+    else:
+        await run_in_threadpool(run_ingestion_background, recording_id, saved_media["file_path"])
+
+    meta = get_recording_meta(recording_id)
+    current_status = meta.get("status", "processing") if meta else "processing"
+
+    return MediaUploadResponse(
+        success=True,
+        message="File uploaded successfully; processing started.",
+        recording_id=recording_id,
+        original_filename=saved_media["original_filename"],
+        saved_filename=saved_media["saved_filename"],
+        file_size=saved_media["file_size"],
+        media_type=saved_media["media_type"],
+        status=current_status,
+        stream_token=create_stream_token(current_user["id"], recording_id),
+    )
+
+
+@router.delete(
+    "/upload/{upload_id}",
+    status_code=status.HTTP_200_OK,
+    summary="Abort and clean up an in-progress chunked upload",
+)
+async def abort_chunked_upload_endpoint(
+    upload_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    abort_chunked_upload(current_user["id"], upload_id)
+    return {"success": True, "upload_id": upload_id}
 
 
 @router.post(

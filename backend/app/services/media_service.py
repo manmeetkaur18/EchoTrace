@@ -1,6 +1,9 @@
+import json
 import logging
+import math
 import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -52,6 +55,9 @@ def get_max_upload_size_bytes() -> int:
 
 # Chunk size for streaming file writes (1 Megabyte at a time)
 CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MB
+
+# Default chunk size for browser multi-part chunked upload requests (8 MB stays well under Cloudflare's 100 MB / 100s edge limits)
+CHUNKED_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MB
 
 # Base directory resolution:
 # __file__ gives us the path to this file: backend/app/services/media_service.py
@@ -834,18 +840,21 @@ def normalize_uploaded_media(recording_id: str, file_path: Union[str, Path]) -> 
     target_path = src_path.parent / f"{clean_id}{target_ext}"
     temp_path = src_path.parent / f".tmp_{clean_id}_{uuid.uuid4().hex[:8]}{target_ext}"
 
+    from app.services.audio_service import resolve_ffmpeg_executable
+
+    ffmpeg_bin = resolve_ffmpeg_executable()
     commands: List[List[str]]
     if is_video:
         # Fast container remux first; if codec/container isn't MP4-compatible (e.g. WebM VP8/VP9/AVI), transcode cleanly
         commands = [
             [
-                "ffmpeg", "-y", "-i", str(src_path),
+                ffmpeg_bin, "-y", "-i", str(src_path),
                 "-map", "0:v:0", "-map", "0:a?",
                 "-c", "copy", "-movflags", "+faststart",
                 str(temp_path),
             ],
             [
-                "ffmpeg", "-y", "-i", str(src_path),
+                ffmpeg_bin, "-y", "-i", str(src_path),
                 "-map", "0:v:0", "-map", "0:a?",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
@@ -855,7 +864,7 @@ def normalize_uploaded_media(recording_id: str, file_path: Union[str, Path]) -> 
     else:
         commands = [
             [
-                "ffmpeg", "-y", "-i", str(src_path),
+                ffmpeg_bin, "-y", "-i", str(src_path),
                 "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
                 str(temp_path),
             ]
@@ -887,3 +896,243 @@ def normalize_uploaded_media(recording_id: str, file_path: Union[str, Path]) -> 
         if temp_path.exists():
             temp_path.unlink(missing_ok=True)
         raise
+
+
+def _get_chunk_session_dir(upload_id: str) -> Path:
+    clean_id = validate_recording_id(upload_id)
+    upload_root = get_upload_dir().resolve()
+    chunks_root = (upload_root / ".chunks").resolve()
+    session_dir = (chunks_root / clean_id).resolve()
+    if chunks_root not in session_dir.parents:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid upload session ID.")
+    return session_dir
+
+
+def _load_chunk_session(user_id: str, upload_id: str) -> Tuple[Path, Dict[str, Any]]:
+    try:
+        session_dir = _get_chunk_session_dir(upload_id)
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+
+    meta_path = session_dir / "session.json"
+    if not meta_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Upload session not found or expired. Please restart the upload.",
+        )
+
+    session = json.loads(meta_path.read_text(encoding="utf-8"))
+    if session.get("user_id") != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this upload session.",
+        )
+    return session_dir, session
+
+
+def init_chunked_upload(
+    user_id: str,
+    filename: str,
+    file_size: int,
+    chunk_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Initialize a disk-backed chunked upload session for large multi-hundred-MB videos."""
+    original_filename = Path(filename or "").name
+    file_extension = Path(original_filename).suffix.lower()
+    if not file_extension or file_extension not in ALLOWED_EXTENSIONS:
+        allowed_list = ", ".join(sorted(ALLOWED_EXTENSIONS))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file format '{file_extension}'. Allowed formats are: {allowed_list}",
+        )
+
+    if file_size <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The selected file is empty (0 bytes).",
+        )
+
+    max_bytes = get_max_upload_size_bytes()
+    max_mb = max(1, round(max_bytes / (1024 * 1024)))
+    if file_size > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File size exceeds the {max_mb} MB upload limit.",
+        )
+
+    resolved_chunk_size = int(chunk_size or CHUNKED_UPLOAD_CHUNK_BYTES)
+    resolved_chunk_size = max(256 * 1024, min(resolved_chunk_size, 50 * 1024 * 1024))
+    total_chunks = max(1, math.ceil(file_size / resolved_chunk_size))
+
+    upload_id = str(uuid.uuid4())
+    media_type = "video" if file_extension in VIDEO_UPLOAD_EXTENSIONS else "audio"
+    session_dir = _get_chunk_session_dir(upload_id)
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    session_data = {
+        "upload_id": upload_id,
+        "user_id": user_id,
+        "original_filename": original_filename,
+        "file_extension": file_extension,
+        "media_type": media_type,
+        "declared_size": int(file_size),
+        "chunk_size": resolved_chunk_size,
+        "total_chunks": total_chunks,
+        "created_at": time.time(),
+    }
+    (session_dir / "session.json").write_text(json.dumps(session_data), encoding="utf-8")
+    return {
+        "upload_id": upload_id,
+        "chunk_size": resolved_chunk_size,
+        "total_chunks": total_chunks,
+        "max_upload_size_mb": max_mb,
+    }
+
+
+async def save_upload_chunk(
+    user_id: str,
+    upload_id: str,
+    chunk_index: int,
+    chunk_file: UploadFile,
+) -> Dict[str, Any]:
+    """Stream a single upload chunk cleanly to disk without buffering in RAM."""
+    session_dir, session = _load_chunk_session(user_id, upload_id)
+    total_chunks = int(session["total_chunks"])
+    if chunk_index < 0 or chunk_index >= total_chunks:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid chunk index {chunk_index}; expected 0..{total_chunks - 1}.",
+        )
+
+    part_path = session_dir / f"part_{chunk_index:06d}"
+    tmp_part_path = session_dir / f".tmp_part_{chunk_index:06d}_{uuid.uuid4().hex[:6]}"
+    max_chunk_bytes = int(session["chunk_size"]) + (1024 * 1024)  # small tolerance for last/overhead
+    bytes_written = 0
+
+    try:
+        with open(tmp_part_path, "wb") as buf:
+            while True:
+                data = await chunk_file.read(CHUNK_SIZE_BYTES)
+                if not data:
+                    break
+                bytes_written += len(data)
+                if bytes_written > max_chunk_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="Uploaded chunk exceeds allowed chunk size.",
+                    )
+                buf.write(data)
+        if bytes_written == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Uploaded chunk is empty.",
+            )
+        tmp_part_path.replace(part_path)
+    except HTTPException:
+        if tmp_part_path.exists():
+            tmp_part_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        if tmp_part_path.exists():
+            tmp_part_path.unlink(missing_ok=True)
+        logger.exception("Error writing upload chunk %s/%s", upload_id, chunk_index)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save upload chunk.",
+        ) from exc
+    finally:
+        await chunk_file.close()
+
+    return {
+        "success": True,
+        "upload_id": upload_id,
+        "chunk_index": chunk_index,
+        "bytes_written": bytes_written,
+    }
+
+
+def finalize_chunked_upload(user_id: str, upload_id: str) -> Dict[str, Any]:
+    """Assemble uploaded chunks into the final media file using minimal disk/RAM overhead."""
+    session_dir, session = _load_chunk_session(user_id, upload_id)
+    total_chunks = int(session["total_chunks"])
+    part_paths: List[Path] = []
+    missing_indices: List[int] = []
+    for idx in range(total_chunks):
+        part_p = session_dir / f"part_{idx:06d}"
+        if not part_p.is_file():
+            missing_indices.append(idx)
+        else:
+            part_paths.append(part_p)
+
+    if missing_indices:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Upload incomplete; missing chunk(s): {missing_indices[:5]}",
+        )
+
+    upload_dir = get_upload_dir()
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    recording_id = str(uuid.uuid4())
+    file_extension = session["file_extension"]
+    unique_filename = f"{recording_id}{file_extension}"
+    destination_path = upload_dir / unique_filename
+    tmp_assembled_path = upload_dir / f".tmp_assembled_{unique_filename}"
+
+    max_bytes = get_max_upload_size_bytes()
+    max_mb = max(1, round(max_bytes / (1024 * 1024)))
+    total_bytes_written = 0
+
+    try:
+        with open(tmp_assembled_path, "wb") as out_buf:
+            for part_p in part_paths:
+                with open(part_p, "rb") as in_buf:
+                    while True:
+                        block = in_buf.read(CHUNK_SIZE_BYTES)
+                        if not block:
+                            break
+                        total_bytes_written += len(block)
+                        if total_bytes_written > max_bytes:
+                            raise HTTPException(
+                                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                                detail=f"File size exceeds the {max_mb} MB upload limit.",
+                            )
+                        out_buf.write(block)
+                # Remove each consumed chunk immediately to keep peak disk usage near 1x file size
+                part_p.unlink(missing_ok=True)
+
+        if total_bytes_written == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded file is empty (0 bytes).",
+            )
+
+        tmp_assembled_path.replace(destination_path)
+    except HTTPException:
+        if tmp_assembled_path.exists():
+            tmp_assembled_path.unlink(missing_ok=True)
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        if tmp_assembled_path.exists():
+            tmp_assembled_path.unlink(missing_ok=True)
+        shutil.rmtree(session_dir, ignore_errors=True)
+        logger.exception("Error assembling chunked upload %s", upload_id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to assemble uploaded media file.",
+        ) from exc
+
+    shutil.rmtree(session_dir, ignore_errors=True)
+    return {
+        "saved_filename": unique_filename,
+        "original_filename": session["original_filename"],
+        "file_size": total_bytes_written,
+        "media_type": session["media_type"],
+        "file_path": str(destination_path),
+    }
+
+
+def abort_chunked_upload(user_id: str, upload_id: str) -> None:
+    """Cancel and clean up temporary chunks for an in-progress upload session."""
+    session_dir, _ = _load_chunk_session(user_id, upload_id)
+    shutil.rmtree(session_dir, ignore_errors=True)

@@ -745,6 +745,105 @@ class TestMediaAPI(unittest.TestCase):
 
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.json()["status"], "healthy")
+        self.assertIn("ffmpeg_available", resp.json())
+
+    def test_chunked_upload_init_chunks_complete_and_cleanup(self):
+        """Chunked upload accepts multi-part chunks, enforces ownership, assembles file cleanly, and removes temp chunks."""
+        upload_root = self.tmp_path / "chunk_uploads"
+        payload_bytes = b"\x00\x00\x00\x18ftypmp42" + (b"ABCDEFGH12345678" * 40000)  # ~640 KB
+        chunk_size = 262144  # 256 KB -> 3 chunks
+
+        with (
+            patch("app.services.media_service.UPLOAD_DIR", upload_root),
+            patch("app.api.media.ingest_recording", return_value={"status": "success", "duration_seconds": 10.0, "chunk_count": 1}),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+        ):
+            init_resp = self.client.post(
+                "/media/upload/init",
+                json={
+                    "filename": "lecture_37min.mp4",
+                    "file_size": len(payload_bytes),
+                    "chunk_size": chunk_size,
+                },
+            )
+            self.assertEqual(init_resp.status_code, status.HTTP_200_OK, msg=init_resp.text)
+            init_data = init_resp.json()
+            upload_id = init_data["upload_id"]
+            self.assertEqual(init_data["total_chunks"], 3)
+
+            # Different user must receive 403 Forbidden
+            saved_override = app.dependency_overrides[get_current_user]
+            try:
+                app.dependency_overrides[get_current_user] = lambda: {"id": "other-user", "name": "Other", "email": "o@x.com", "created_at": 1.0}
+                forbidden = self.client.post(
+                    "/media/upload/chunk",
+                    data={"upload_id": upload_id, "chunk_index": "0"},
+                    files={"file": ("part0", io.BytesIO(payload_bytes[:chunk_size]), "application/octet-stream")},
+                )
+                self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+            finally:
+                app.dependency_overrides[get_current_user] = saved_override
+
+            # Upload all 3 chunks as rightful owner
+            for idx in range(3):
+                chunk_slice = payload_bytes[idx * chunk_size : (idx + 1) * chunk_size]
+                c_resp = self.client.post(
+                    "/media/upload/chunk",
+                    data={"upload_id": upload_id, "chunk_index": str(idx)},
+                    files={"file": (f"part{idx}", io.BytesIO(chunk_slice), "application/octet-stream")},
+                )
+                self.assertEqual(c_resp.status_code, status.HTTP_200_OK, msg=c_resp.text)
+
+            done_resp = self.client.post(
+                "/media/upload/complete?async_process=false",
+                json={"upload_id": upload_id},
+            )
+            self.assertEqual(done_resp.status_code, status.HTTP_201_CREATED, msg=done_resp.text)
+            done_data = done_resp.json()
+            rec_id = done_data["recording_id"]
+
+            assembled = upload_root / done_data["saved_filename"]
+            self.assertTrue(assembled.is_file())
+            self.assertEqual(assembled.read_bytes(), payload_bytes)
+            self.assertFalse((upload_root / ".chunks" / upload_id).exists())
+
+            meta = media_service.get_recording_meta(rec_id, db_path=self.db_path)
+            self.assertEqual(meta["owner_user_id"], self.test_user["id"])
+            self.assertEqual(meta["media_type"], "video")
+            self.assertEqual(meta["status"], "ready")
+
+            # Abort cleanup endpoint works too
+            init2 = self.client.post(
+                "/media/upload/init",
+                json={"filename": "cancel_me.mp4", "file_size": chunk_size, "chunk_size": chunk_size},
+            ).json()
+            del_resp = self.client.delete(f"/media/upload/{init2['upload_id']}")
+            self.assertEqual(del_resp.status_code, status.HTTP_200_OK)
+            self.assertFalse((upload_root / ".chunks" / init2["upload_id"]).exists())
+
+    def test_audio_duration_falls_back_to_ffmpeg_when_ffprobe_missing(self):
+        """When system ffprobe raises FileNotFoundError, get_media_duration falls back to ffmpeg -i parsing."""
+        import subprocess
+        from app.services import audio_service
+
+        sample_file = self.tmp_path / "dummy_37min.mp4"
+        sample_file.write_bytes(b"\x00" * 512)
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "ffprobe":
+                raise FileNotFoundError("ffprobe not installed")
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=1,
+                stdout="",
+                stderr="Input #0, mov,mp4...\n  Duration: 00:37:00.50, start: 0.000000, bitrate: 800 kb/s",
+            )
+
+        with patch("subprocess.run", side_effect=fake_run):
+            dur = audio_service.get_media_duration(sample_file)
+
+        self.assertAlmostEqual(dur, 2220.5, places=2)
 
 
 if __name__ == "__main__":
