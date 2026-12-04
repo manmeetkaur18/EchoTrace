@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from fastapi import HTTPException, UploadFile, status
 
+from app.services.registry_service import resolve_data_dir
+
 # Configure module logger for server-side error diagnostics
 logger = logging.getLogger(__name__)
 
@@ -28,9 +30,25 @@ CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MB
 # .parent.parent.parent -> backend/
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 
-# Destination directory: backend/data/uploads/
-UPLOAD_DIR = BACKEND_DIR / "data" / "uploads"
-PROCESSED_DIR = BACKEND_DIR / "data" / "processed"
+# Destination directories under ECHOTRACE_DATA_DIR (defaults to backend/data/)
+UPLOAD_DIR = resolve_data_dir() / "uploads"
+PROCESSED_DIR = resolve_data_dir() / "processed"
+_INITIAL_UPLOAD_DIR = UPLOAD_DIR
+_INITIAL_PROCESSED_DIR = PROCESSED_DIR
+
+
+def get_upload_dir() -> Path:
+    """Resolve the uploads directory (honoring test patches and ECHOTRACE_DATA_DIR)."""
+    if UPLOAD_DIR != _INITIAL_UPLOAD_DIR:
+        return Path(UPLOAD_DIR)
+    return resolve_data_dir() / "uploads"
+
+
+def get_processed_dir() -> Path:
+    """Resolve the processed media directory (honoring test patches and ECHOTRACE_DATA_DIR)."""
+    if PROCESSED_DIR != _INITIAL_PROCESSED_DIR:
+        return Path(PROCESSED_DIR)
+    return resolve_data_dir() / "processed"
 
 # Regex for safe recording ID: alphanumeric, dash, underscore, 1..64 chars
 SAFE_RECORDING_ID_REGEX = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -147,23 +165,27 @@ def validate_recording_id(recording_id: str) -> str:
 def get_media_file_path(recording_id: str) -> Optional[Path]:
     """
     Safely locates the media file on disk for a given recording_id.
-    Inspects UPLOAD_DIR (and PROCESSED_DIR as fallback).
+    Inspects uploads (and processed as fallback).
     Prevents path traversal by strictly validating the recording_id.
     """
     clean_id = validate_recording_id(recording_id)
+    upload_dir = get_upload_dir()
+    processed_dir = get_processed_dir()
 
-    # 1. Search UPLOAD_DIR for matching allowed media extensions
-    if UPLOAD_DIR.is_dir():
+    # 1. Search uploads directory for matching allowed media extensions
+    if upload_dir.is_dir():
+        upload_root = upload_dir.resolve()
         for ext in sorted(ALLOWED_EXTENSIONS):
-            candidate = (UPLOAD_DIR / f"{clean_id}{ext}").resolve()
-            # Guard against path traversal escaping UPLOAD_DIR
-            if candidate.is_file() and UPLOAD_DIR.resolve() in candidate.parents:
+            candidate = (upload_dir / f"{clean_id}{ext}").resolve()
+            # Guard against path traversal escaping upload directory
+            if candidate.is_file() and upload_root in candidate.parents:
                 return candidate
 
-    # 2. Search PROCESSED_DIR fallback (e.g. for extracted WAVs)
-    if PROCESSED_DIR.is_dir():
-        candidate_wav = (PROCESSED_DIR / f"{clean_id}.wav").resolve()
-        if candidate_wav.is_file() and PROCESSED_DIR.resolve() in candidate_wav.parents:
+    # 2. Search processed directory fallback (e.g. for extracted WAVs)
+    if processed_dir.is_dir():
+        processed_root = processed_dir.resolve()
+        candidate_wav = (processed_dir / f"{clean_id}.wav").resolve()
+        if candidate_wav.is_file() and processed_root in candidate_wav.parents:
             return candidate_wav
 
     return None
@@ -598,13 +620,15 @@ def delete_recording_data(
 
         # 5. Clean up media and temporary files strictly scoped to this recording_id
         removed_files: List[str] = []
+        upload_dir = get_upload_dir()
+        processed_dir = get_processed_dir()
 
-        # Check UPLOAD_DIR
-        if UPLOAD_DIR.is_dir():
-            upload_dir_resolved = UPLOAD_DIR.resolve()
+        # Check uploads directory
+        if upload_dir.is_dir():
+            upload_dir_resolved = upload_dir.resolve()
             for ext in ALLOWED_EXTENSIONS | {".media", ".bin"}:
                 for prefix in (clean_id, f"tmp_{clean_id}"):
-                    candidate = (UPLOAD_DIR / f"{prefix}{ext}").resolve()
+                    candidate = (upload_dir / f"{prefix}{ext}").resolve()
                     if candidate.is_file() and upload_dir_resolved in candidate.parents:
                         try:
                             candidate.unlink()
@@ -612,11 +636,11 @@ def delete_recording_data(
                         except Exception as unlink_err:
                             logger.warning("Failed to unlink '%s': %s", candidate, unlink_err)
 
-        # Check PROCESSED_DIR
-        if PROCESSED_DIR.is_dir():
-            proc_dir_resolved = PROCESSED_DIR.resolve()
+        # Check processed directory
+        if processed_dir.is_dir():
+            proc_dir_resolved = processed_dir.resolve()
             # Direct extracted audio file
-            candidate_wav = (PROCESSED_DIR / f"{clean_id}.wav").resolve()
+            candidate_wav = (processed_dir / f"{clean_id}.wav").resolve()
             if candidate_wav.is_file() and proc_dir_resolved in candidate_wav.parents:
                 try:
                     candidate_wav.unlink()
@@ -625,7 +649,7 @@ def delete_recording_data(
                     logger.warning("Failed to unlink '%s': %s", candidate_wav, unlink_err)
 
             # Segmented files if any
-            for seg_file in PROCESSED_DIR.glob(f"{clean_id}_seg_*.wav"):
+            for seg_file in processed_dir.glob(f"{clean_id}_seg_*.wav"):
                 seg_resolved = seg_file.resolve()
                 if seg_resolved.is_file() and proc_dir_resolved in seg_resolved.parents:
                     try:
@@ -692,9 +716,10 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
     # 3. Generate a secure, unique filename using uuid4
     unique_filename = f"{uuid.uuid4()}{file_extension}"
 
-    # 4. Ensure the destination upload directory exists (backend/data/uploads/)
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    destination_path = UPLOAD_DIR / unique_filename
+    # 4. Ensure the destination upload directory exists (<ECHOTRACE_DATA_DIR>/uploads/)
+    upload_dir = get_upload_dir()
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    destination_path = upload_dir / unique_filename
 
     total_bytes_written = 0
 

@@ -465,6 +465,26 @@ class TestEmailServiceResend(unittest.TestCase):
         self.assertNotIn(raw_tok, joined)
         self.assertNotIn(fake_key, joined)
 
+    def test_production_reset_link_rejects_localhost_and_uses_https_domain(self):
+        for bad_url in ("", "http://localhost:5174", "http://127.0.0.1:5174", "http://echotrace.vercel.app"):
+            with patch.dict(
+                os.environ,
+                {"ECHOTRACE_ENV": "production", "FRONTEND_BASE_URL": bad_url},
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError):
+                    email_service.get_frontend_base_url()
+
+        with patch.dict(
+            os.environ,
+            {"ECHOTRACE_ENV": "production", "FRONTEND_BASE_URL": "https://echotrace.vercel.app/"},
+            clear=False,
+        ):
+            self.assertEqual(
+                email_service.build_reset_link("tok123"),
+                "https://echotrace.vercel.app/reset-password?token=tok123",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

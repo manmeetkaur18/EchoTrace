@@ -425,6 +425,80 @@ class TestAuthAndUserIsolation(unittest.TestCase):
             status.HTTP_200_OK,
         )
 
+    def test_production_cors_and_cookie_security_defaults(self):
+        import os
+        from app import main as app_main
+        from app.routers import auth as auth_router
+
+        with patch.dict(
+            os.environ,
+            {
+                "ECHOTRACE_ENV": "production",
+                "FRONTEND_BASE_URL": "https://echotrace-app.vercel.app/",
+                "CORS_ALLOWED_ORIGINS": "*, https://custom.echotrace.app/",
+                "CORS_ALLOW_ORIGIN_REGEX": "",
+                "COOKIE_SECURE": "",
+                "COOKIE_SAMESITE": "",
+            },
+            clear=False,
+        ):
+            origins = app_main.get_allowed_cors_origins()
+            self.assertEqual(origins, ["https://custom.echotrace.app", "https://echotrace-app.vercel.app"])
+            self.assertNotIn("*", origins)
+            self.assertNotIn("http://localhost:5174", origins)
+            self.assertIsNone(app_main.get_allowed_origin_regex())
+            self.assertEqual(auth_router._cookie_security_kwargs(), {"secure": True, "samesite": "none"})
+
+        # Bare hostname without scheme normalizes safely to https://
+        with patch.dict(
+            os.environ,
+            {
+                "ECHOTRACE_ENV": "production",
+                "FRONTEND_BASE_URL": "echotrace-bare.vercel.app/",
+                "CORS_ALLOWED_ORIGINS": "",
+            },
+            clear=False,
+        ):
+            self.assertEqual(app_main.get_allowed_cors_origins(), ["https://echotrace-bare.vercel.app"])
+
+    def test_echotrace_data_dir_resolution_across_services(self):
+        import os
+        from app.services import audio_service, url_ingestion_service, vector_store_service
+
+        custom_root = Path(self.tmp_dir) / "persistent_mount"
+        with patch.dict(os.environ, {"ECHOTRACE_DATA_DIR": str(custom_root)}, clear=False):
+            # Temporarily restore unpatched registry/media constants so env-var resolution runs
+            with (
+                patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", registry_service._INITIAL_REGISTRY_DB_PATH),
+                patch("app.services.media_service.UPLOAD_DIR", media_service._INITIAL_UPLOAD_DIR),
+                patch("app.services.media_service.PROCESSED_DIR", media_service._INITIAL_PROCESSED_DIR),
+            ):
+                resolved = registry_service.resolve_data_dir()
+                self.assertEqual(resolved, custom_root.resolve())
+
+                db_file = registry_service._resolve_db_path()
+                self.assertEqual(db_file, custom_root.resolve() / "registry.sqlite3")
+                registry_service.init_registry()
+                self.assertTrue(db_file.is_file())
+
+                chroma_dir = vector_store_service.get_chroma_data_dir()
+                self.assertEqual(chroma_dir, custom_root.resolve() / "chroma")
+                col = vector_store_service.get_vector_collection()
+                self.assertIsNotNone(col)
+                self.assertTrue(chroma_dir.is_dir())
+
+                self.assertEqual(media_service.get_upload_dir(), custom_root.resolve() / "uploads")
+                self.assertEqual(media_service.get_processed_dir(), custom_root.resolve() / "processed")
+                self.assertEqual(audio_service.get_processed_dir(), custom_root.resolve() / "processed")
+                self.assertEqual(url_ingestion_service.get_upload_dir(), custom_root.resolve() / "uploads")
+
+        # Empty ECHOTRACE_DATA_DIR preserves local <backend>/data default
+        with patch.dict(os.environ, {"ECHOTRACE_DATA_DIR": ""}, clear=False):
+            self.assertEqual(
+                registry_service.resolve_data_dir(),
+                (registry_service.BACKEND_DIR / "data").resolve(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

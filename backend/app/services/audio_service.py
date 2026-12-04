@@ -5,6 +5,8 @@ import subprocess
 from typing import List, Optional, Tuple, Union
 from fastapi import HTTPException, status
 
+from app.services.registry_service import resolve_data_dir
+
 # Configure module logger for server-side troubleshooting
 logger = logging.getLogger(__name__)
 
@@ -29,8 +31,16 @@ MAX_SEGMENT_SIZE_BYTES = 20_000_000
 # .parent.parent.parent -> backend/
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 
-# Destination directory for extracted audio: backend/data/processed/
-PROCESSED_DIR = BACKEND_DIR / "data" / "processed"
+# Destination directory for extracted audio: <ECHOTRACE_DATA_DIR>/processed/
+PROCESSED_DIR = resolve_data_dir() / "processed"
+_INITIAL_PROCESSED_DIR = PROCESSED_DIR
+
+
+def get_processed_dir() -> Path:
+    """Resolve the processed media directory (honoring test patches and ECHOTRACE_DATA_DIR)."""
+    if PROCESSED_DIR != _INITIAL_PROCESSED_DIR:
+        return Path(PROCESSED_DIR)
+    return resolve_data_dir() / "processed"
 
 
 def get_media_duration(file_path: Union[str, Path]) -> float:
@@ -420,13 +430,14 @@ def extract_audio_from_video(video_path: Union[str, Path]) -> str:
             detail=f"Video file not found: {input_path.name}",
         )
 
-    # 2. Ensure output directory exists (backend/data/processed/)
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+    # 2. Ensure output directory exists (<ECHOTRACE_DATA_DIR>/processed/)
+    processed_dir = get_processed_dir()
+    processed_dir.mkdir(parents=True, exist_ok=True)
 
     # 3. Use the recording UUID (file stem) as the output audio filename
     # Example: "e7b99c85-23c1-48e0-bb15-38dbfa188a10.mp4" -> "e7b99c85-23c1-48e0-bb15-38dbfa188a10.wav"
     recording_id = input_path.stem
-    output_path = PROCESSED_DIR / f"{recording_id}.wav"
+    output_path = processed_dir / f"{recording_id}.wav"
 
     # 4. Construct FFmpeg command arguments as a list (avoiding shell=True for security)
     cmd = [

@@ -13,7 +13,7 @@ import smtplib
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Dict
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from dotenv import load_dotenv
@@ -40,7 +40,24 @@ def is_production_env() -> bool:
 
 
 def get_frontend_base_url() -> str:
-    raw = os.getenv("FRONTEND_BASE_URL", "http://localhost:5174").strip()
+    raw = os.getenv("FRONTEND_BASE_URL", "").strip()
+    if is_production_env():
+        if not raw:
+            raise RuntimeError(
+                "FRONTEND_BASE_URL must be configured to your https:// production frontend URL when ECHOTRACE_ENV=production."
+            )
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme != "https"
+            or not parsed.netloc
+            or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+        ):
+            raise RuntimeError(
+                "FRONTEND_BASE_URL must use https:// and must not point to localhost in production."
+            )
+        return raw.rstrip("/")
+
     return (raw or "http://localhost:5174").rstrip("/")
 
 
@@ -236,7 +253,7 @@ def send_password_reset_email(
     resend_key = os.getenv("RESEND_API_KEY", "").strip()
     smtp_host = os.getenv("SMTP_HOST", "").strip()
     sender_env = os.getenv("EMAIL_FROM", "").strip()
-    frontend_base = get_frontend_base_url()
+    raw_frontend = os.getenv("FRONTEND_BASE_URL", "").strip() or "http://localhost:5174"
     recipient_domain = _extract_email_domain(to_email) or "unknown"
 
     provider = "resend" if resend_key else ("smtp" if smtp_host else "none")
@@ -247,8 +264,12 @@ def send_password_reset_email(
         "yes" if bool(resend_key) else "no",
         "yes" if bool(sender_env) else "no",
         recipient_domain,
-        frontend_base,
+        raw_frontend.rstrip("/"),
     )
+
+    if not resend_key and not smtp_host and is_production_env():
+        logger.error("No transactional email provider configured (RESEND_API_KEY/SMTP_HOST missing in production).")
+        raise RuntimeError("No transactional email provider configured in production.")
 
     reset_url = build_reset_link(raw_token)
     content = build_password_reset_email(

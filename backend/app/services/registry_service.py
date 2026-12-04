@@ -1,10 +1,13 @@
 import logging
+import os
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Union
+
+from dotenv import load_dotenv
 
 # Configure module logger for server-side diagnostics
 logger = logging.getLogger(__name__)
@@ -15,8 +18,30 @@ logger = logging.getLogger(__name__)
 # .parent.parent -> app/
 # .parent.parent.parent -> backend/
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-DEFAULT_REGISTRY_DB_DIR = BACKEND_DIR / "data"
+ENV_PATH = BACKEND_DIR / ".env"
+
+if ENV_PATH.is_file():
+    load_dotenv(dotenv_path=ENV_PATH)
+
+
+def resolve_data_dir() -> Path:
+    """
+    Resolve the persistent root data directory from ECHOTRACE_DATA_DIR.
+    Defaults to `<backend>/data` for local development. Relative paths resolve
+    against BACKEND_DIR so working directory differences never scatter data.
+    """
+    raw = os.getenv("ECHOTRACE_DATA_DIR", "").strip()
+    if raw:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = BACKEND_DIR / candidate
+        return candidate.resolve()
+    return (BACKEND_DIR / "data").resolve()
+
+
+DEFAULT_REGISTRY_DB_DIR = resolve_data_dir()
 DEFAULT_REGISTRY_DB_PATH = DEFAULT_REGISTRY_DB_DIR / "registry.sqlite3"
+_INITIAL_REGISTRY_DB_PATH = DEFAULT_REGISTRY_DB_PATH
 
 
 # ---------------------------------------------------------
@@ -91,8 +116,10 @@ def _resolve_db_path(db_path: Optional[Union[str, Path]] = None) -> Path:
     """Resolves and ensures the directory for the target SQLite database exists."""
     if db_path is not None:
         p = Path(db_path).resolve()
+    elif DEFAULT_REGISTRY_DB_PATH != _INITIAL_REGISTRY_DB_PATH:
+        p = Path(DEFAULT_REGISTRY_DB_PATH).resolve()
     else:
-        p = DEFAULT_REGISTRY_DB_PATH
+        p = resolve_data_dir() / "registry.sqlite3"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 

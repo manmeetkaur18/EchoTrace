@@ -17,13 +17,22 @@ from app.services.pipeline_service import (
     VIDEO_EXTENSIONS,
     ingest_recording,
 )
+from app.services.registry_service import resolve_data_dir
 
 # Configure module logger for server-side diagnostics
 logger = logging.getLogger(__name__)
 
-# Base directory paths matching EchoTrace convention
+# Base directory paths under ECHOTRACE_DATA_DIR (defaults to backend/data/uploads/)
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-UPLOAD_DIR = BACKEND_DIR / "data" / "uploads"
+UPLOAD_DIR = resolve_data_dir() / "uploads"
+_INITIAL_UPLOAD_DIR = UPLOAD_DIR
+
+
+def get_upload_dir() -> Path:
+    """Resolve the uploads directory (honoring test patches and ECHOTRACE_DATA_DIR)."""
+    if UPLOAD_DIR != _INITIAL_UPLOAD_DIR:
+        return Path(UPLOAD_DIR)
+    return resolve_data_dir() / "uploads"
 
 # ---------------------------------------------------------
 # Security & Limit Configuration
@@ -372,7 +381,8 @@ def download_media_from_url(
     """
     current_url = validate_url_security(url)
     rec_id = recording_id.strip() if recording_id else str(uuid.uuid4())
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    upload_dir = get_upload_dir()
+    upload_dir.mkdir(parents=True, exist_ok=True)
 
     client_timeout = httpx.Timeout(
         timeout=READ_TIMEOUT_SECONDS,
@@ -445,7 +455,7 @@ def download_media_from_url(
 
                 # Stream response body to disk
                 temp_filename = f"tmp_{rec_id}.bin"
-                temp_target_path = UPLOAD_DIR / temp_filename
+                temp_target_path = upload_dir / temp_filename
 
                 total_downloaded = 0
                 header_sample = bytearray()
@@ -495,7 +505,7 @@ def download_media_from_url(
 
                 # Rename to permanent server-side safe UUID filename
                 final_filename = f"{rec_id}{final_ext}"
-                final_path = UPLOAD_DIR / final_filename
+                final_path = upload_dir / final_filename
 
                 if temp_target_path.exists():
                     temp_target_path.replace(final_path)

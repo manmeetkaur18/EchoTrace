@@ -19,6 +19,7 @@ from app.services.registry_service import (
     get_version_statuses,
     init_registry,
     mark_version_failed,
+    resolve_data_dir,
     stage_version,
     update_version_heartbeat,
 )
@@ -36,9 +37,10 @@ ENV_PATH = BACKEND_DIR / ".env"
 if ENV_PATH.is_file():
     load_dotenv(dotenv_path=ENV_PATH)
 
-# Persistent database directory: backend/data/chroma/
+# Persistent database directory: <ECHOTRACE_DATA_DIR>/chroma/ (defaults to backend/data/chroma/)
 # Excluded by .gitignore to keep vector index binaries out of version control
-CHROMA_DATA_DIR = BACKEND_DIR / "data" / "chroma"
+CHROMA_DATA_DIR = resolve_data_dir() / "chroma"
+_INITIAL_CHROMA_DATA_DIR = CHROMA_DATA_DIR
 
 # Name of the collection dedicated to storing timestamp-aligned transcript chunks
 COLLECTION_NAME = "echotrace_transcript_chunks"
@@ -47,9 +49,16 @@ _CLIENT_CACHE: Dict[str, chromadb.PersistentClient] = {}
 _CLIENT_LOCK = threading.Lock()
 
 
+def get_chroma_data_dir() -> Path:
+    """Resolve the active ChromaDB persistence directory (honoring test patches and ECHOTRACE_DATA_DIR)."""
+    if CHROMA_DATA_DIR != _INITIAL_CHROMA_DATA_DIR:
+        return Path(CHROMA_DATA_DIR)
+    return resolve_data_dir() / "chroma"
+
+
 def get_chroma_client() -> chromadb.PersistentClient:
     """
-    Initializes and returns a persistent ChromaDB client anchored to backend/data/chroma/.
+    Initializes and returns a persistent ChromaDB client anchored to <ECHOTRACE_DATA_DIR>/chroma/.
 
     Caches client instances by resolved storage path so concurrent requests reuse the
     same PersistentClient without triggering ChromaDB SharedSystemClient settings conflicts.
@@ -60,9 +69,10 @@ def get_chroma_client() -> chromadb.PersistentClient:
     Raises:
         Exception: If the storage directory cannot be created or ChromaDB fails to initialize.
     """
+    chroma_dir = get_chroma_data_dir()
     try:
-        CHROMA_DATA_DIR.mkdir(parents=True, exist_ok=True)
-        resolved_key = str(CHROMA_DATA_DIR.resolve())
+        chroma_dir.mkdir(parents=True, exist_ok=True)
+        resolved_key = str(chroma_dir.resolve())
         with _CLIENT_LOCK:
             cached = _CLIENT_CACHE.get(resolved_key)
             if cached is None:
@@ -72,7 +82,7 @@ def get_chroma_client() -> chromadb.PersistentClient:
     except Exception as exc:
         logger.exception(
             "Failed to initialize ChromaDB PersistentClient at '%s': %s",
-            CHROMA_DATA_DIR,
+            chroma_dir,
             exc,
         )
         raise
@@ -100,7 +110,7 @@ def get_vector_collection() -> Collection:
         logger.info(
             "Accessing ChromaDB collection '%s' (storage path: %s)...",
             COLLECTION_NAME,
-            CHROMA_DATA_DIR,
+            get_chroma_data_dir(),
         )
 
         collection = client.get_or_create_collection(

@@ -6,9 +6,10 @@
 const AUTH_TOKEN_STORAGE_KEY = 'echotrace_auth_token';
 
 function getApiBaseUrl() {
-  const envUrl = import.meta.env.VITE_API_BASE_URL;
-  if (envUrl) {
-    return envUrl.replace(/\/+$/, '');
+  const rawEnv = (import.meta.env.VITE_API_BASE_URL || '').trim();
+  if (rawEnv) {
+    const withProtocol = /^https?:\/\//i.test(rawEnv) ? rawEnv : `https://${rawEnv}`;
+    return withProtocol.replace(/\/+$/, '');
   }
   if (typeof window !== 'undefined' && window.location) {
     const port = window.location.port;
@@ -49,11 +50,21 @@ export async function authFetch(url, options = {}) {
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  return fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  try {
+    return await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
+  } catch (netErr) {
+    console.error('Network or CORS request failed for', url, netErr);
+    const err = new Error(
+      'Unable to reach the EchoTrace service right now. If the server just woke up, wait 20–30 seconds and try again.'
+    );
+    err.isNetworkError = true;
+    err.cause = netErr;
+    throw err;
+  }
 }
 
 async function parseApiError(res, fallbackMessage) {

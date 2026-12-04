@@ -12,11 +12,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from app.services.pipeline_service import AUDIO_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
+from app.services.registry_service import resolve_data_dir
 
 logger = logging.getLogger(__name__)
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-UPLOAD_DIR = BACKEND_DIR / "data" / "uploads"
+UPLOAD_DIR = resolve_data_dir() / "uploads"
 
 # ---------------------------------------------------------
 # Configurable Limits & Security Constants
@@ -451,7 +452,7 @@ class DirectMediaProvider(BaseURLProvider):
             )
 
         # Normalize .webm/.ogg/.flac into core .mp4/.m4a if needed
-        target_upload_dir = url_ingestion_service.UPLOAD_DIR
+        target_upload_dir = url_ingestion_service.get_upload_dir()
         final_path, final_ext, media_type = normalize_downloaded_media(
             source_path=downloaded_path,
             recording_id=recording_id,
@@ -528,7 +529,7 @@ class PodcastProvider(BaseURLProvider):
                 recording_id=recording_id,
             )
 
-        target_upload_dir = url_ingestion_service.UPLOAD_DIR
+        target_upload_dir = url_ingestion_service.get_upload_dir()
         final_path, final_ext, media_type = normalize_downloaded_media(
             source_path=downloaded_audio_path,
             recording_id=recording_id,
@@ -792,7 +793,7 @@ class YtDlpProvider(BaseURLProvider):
                     retryable=False,
                 )
 
-            target_upload_dir = url_ingestion_service.UPLOAD_DIR
+            target_upload_dir = url_ingestion_service.get_upload_dir()
             final_path, final_ext, media_type = normalize_downloaded_media(
                 source_path=downloaded_file,
                 recording_id=recording_id,

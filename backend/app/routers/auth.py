@@ -143,14 +143,47 @@ def _get_client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _cookie_security_kwargs() -> Dict[str, Any]:
+    env_val = (os.getenv("ECHOTRACE_ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
+    is_prod = env_val == "production"
+
+    secure_raw = os.getenv("COOKIE_SECURE", "").strip().lower()
+    if secure_raw in ("1", "true", "yes"):
+        secure = True
+    elif secure_raw in ("0", "false", "no"):
+        secure = False
+    else:
+        secure = is_prod
+
+    samesite_raw = os.getenv("COOKIE_SAMESITE", "").strip().lower()
+    if samesite_raw in ("lax", "strict", "none"):
+        samesite = samesite_raw
+    else:
+        samesite = "none" if is_prod else "lax"
+
+    return {"secure": secure, "samesite": samesite}
+
+
 def _set_session_cookie(response: Response, token: str) -> None:
+    sec = _cookie_security_kwargs()
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
-        samesite="lax",
+        samesite=sec["samesite"],
+        secure=sec["secure"],
         path="/",
+    )
+
+
+def _clear_session_cookie(response: Response) -> None:
+    sec = _cookie_security_kwargs()
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        samesite=sec["samesite"],
+        secure=sec["secure"],
     )
 
 
@@ -214,7 +247,7 @@ def logout_endpoint(request: Request, response: Response) -> Dict[str, Any]:
     token = extract_session_token(request)
     if token:
         revoke_session_token(token)
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    _clear_session_cookie(response)
     return {"success": True, "message": "Logged out successfully."}
 
 
@@ -455,5 +488,5 @@ def reset_password_endpoint(
             detail=str(val_err),
         )
 
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    _clear_session_cookie(response)
     return ResetPasswordResponse(**result)
