@@ -32,11 +32,14 @@ const STATUS_CONFIG = {
 };
 
 export const STAGE_LABELS = {
+  queued: 'Queued…',
   validating_url: 'Checking link…',
   fetching_metadata: 'Reading details…',
   downloading_media: 'Downloading…',
+  normalizing_media: 'Optimizing format…',
   extracting_audio: 'Preparing audio…',
   transcribing: 'Creating transcript…',
+  chunking_transcript: 'Splitting transcript…',
   generating_embeddings: 'Preparing search…',
   indexing: 'Finishing up…',
   ready: 'Ready',
@@ -97,6 +100,27 @@ export default function RecordingCard({ recording, isActive, onSelect, onDelete,
         </div>
         <StatusBadge status={recording.status} processingStage={recording.processing_stage} />
       </div>
+
+      {recording.status === 'processing' && typeof recording.progress_percent === 'number' && (
+        <div
+          style={{
+            width: '100%',
+            height: 4,
+            borderRadius: 999,
+            background: 'var(--color-border-subtle)',
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              width: `${Math.max(4, Math.min(100, recording.progress_percent))}%`,
+              height: '100%',
+              background: 'var(--color-accent)',
+              transition: 'width 250ms ease',
+            }}
+          />
+        </div>
+      )}
 
       {recording.status === 'failed' && recording.error_message && (
         <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-danger)', lineHeight: 'var(--leading-relaxed)', padding: '0 var(--space-1)' }}>

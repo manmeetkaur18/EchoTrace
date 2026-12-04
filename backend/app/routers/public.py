@@ -4,7 +4,9 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter
 
+from app.services.audio_service import get_max_video_duration_seconds
 from app.services.media_service import get_max_upload_size_mb
+from app.services.url_providers import get_max_ytdlp_download_size_bytes
 
 router = APIRouter(prefix="/api/public", tags=["Public"])
 
@@ -83,5 +85,7 @@ def get_public_overview() -> Dict[str, Any]:
         "public_capabilities": {
             **PUBLIC_PRODUCT_OVERVIEW["public_capabilities"],
             "max_upload_size_mb": get_max_upload_size_mb(),
+            "max_duration_seconds": int(get_max_video_duration_seconds()),
+            "max_url_download_size_mb": get_max_ytdlp_download_size_bytes() // (1024 * 1024),
         },
     }

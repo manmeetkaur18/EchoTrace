@@ -24,7 +24,41 @@ const DEFAULT_MAX_SIZE_MB = (() => {
   const envVal = Number(import.meta.env.VITE_MAX_UPLOAD_SIZE_MB);
   return Number.isFinite(envVal) && envVal >= 1 ? Math.floor(envVal) : 1024;
 })();
-const MAX_URL_SIZE_MB = 100;
+const DEFAULT_MAX_URL_SIZE_MB = 600;
+const DEFAULT_MAX_DURATION_SECONDS = 10800; // 3 hours
+
+function readMediaFileDurationSeconds(file) {
+  return new Promise((resolve) => {
+    if (!file || typeof document === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
+      resolve(null);
+      return;
+    }
+    const ext = getFileExtension(file.name);
+    const isVideo = VIDEO_EXTENSIONS.includes(ext) || file.type?.startsWith('video');
+    const el = document.createElement(isVideo ? 'video' : 'audio');
+    const objUrl = URL.createObjectURL(file);
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      URL.revokeObjectURL(objUrl);
+      el.removeAttribute('src');
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), 3500);
+    el.preload = 'metadata';
+    el.onloadedmetadata = () => {
+      clearTimeout(timer);
+      const dur = el.duration;
+      finish(typeof dur === 'number' && Number.isFinite(dur) && dur > 0 ? dur : null);
+    };
+    el.onerror = () => {
+      clearTimeout(timer);
+      finish(null);
+    };
+    el.src = objUrl;
+  });
+}
 
 function getFileExtension(filename) {
   if (!filename || typeof filename !== 'string') return '';
@@ -77,6 +111,8 @@ export default function UploadDialog({
   open,
   initialTab = 'file',
   maxUploadSizeMb = null,
+  maxDurationSeconds = null,
+  maxUrlDownloadSizeMb = null,
   onClose,
   onUploadSuccess,
 }) {
@@ -85,6 +121,18 @@ export default function UploadDialog({
       ? Math.floor(maxUploadSizeMb)
       : DEFAULT_MAX_SIZE_MB;
   const maxSizeBytes = maxSizeMb * 1024 * 1024;
+  const maxDurationSec =
+    typeof maxDurationSeconds === 'number' && Number.isFinite(maxDurationSeconds) && maxDurationSeconds >= 60
+      ? Math.floor(maxDurationSeconds)
+      : DEFAULT_MAX_DURATION_SECONDS;
+  const maxUrlSizeMb =
+    typeof maxUrlDownloadSizeMb === 'number' && Number.isFinite(maxUrlDownloadSizeMb) && maxUrlDownloadSizeMb >= 50
+      ? Math.floor(maxUrlDownloadSizeMb)
+      : DEFAULT_MAX_URL_SIZE_MB;
+  const maxDurationHoursLabel =
+    maxDurationSec % 3600 === 0
+      ? `${maxDurationSec / 3600} hrs`
+      : `${Math.round(maxDurationSec / 60)} mins`;
 
   const [tab, setTab] = useState(initialTab === 'url' ? 'url' : 'file');
   const [isDragging, setIsDragging] = useState(false);
@@ -149,7 +197,7 @@ export default function UploadDialog({
     return null;
   };
 
-  const selectFile = (file) => {
+  const selectFile = async (file) => {
     const err = validateFile(file);
     if (err) {
       setFileError(err);
@@ -159,6 +207,14 @@ export default function UploadDialog({
     setFileError('');
     setUploadProgress(null);
     setSelectedFile(file);
+
+    const probedDuration = await readMediaFileDurationSeconds(file);
+    if (probedDuration !== null && probedDuration > maxDurationSec) {
+      setFileError(
+        `Video duration (${formatDuration(probedDuration)}) exceeds the maximum allowed limit of ${maxDurationHoursLabel} (${maxDurationSec.toLocaleString()} seconds).`
+      );
+      setSelectedFile(null);
+    }
   };
 
   const onDrop = (e) => {
@@ -346,7 +402,7 @@ export default function UploadDialog({
                       Drop file here or click to browse
                     </p>
                     <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-                      Supports MP4, MOV, MKV, WebM, AVI, M4V video, and MP3, WAV, M4A, OGG, FLAC, AAC audio — up to {maxSizeMb} MB
+                      Supports MP4, MOV, MKV, WebM, AVI, M4V video, and MP3, WAV, M4A, OGG, FLAC, AAC audio — up to {maxSizeMb} MB / {maxDurationHoursLabel}
                     </p>
                   </>
                 )}
@@ -567,6 +623,11 @@ export default function UploadDialog({
                     <p className="truncate" style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
                       {previewData.title || previewData.url}
                     </p>
+                    {previewData.uploader && (
+                      <p className="truncate" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: 2 }}>
+                        By {previewData.uploader}
+                      </p>
+                    )}
                   </div>
                 </div>
               )}
@@ -605,10 +666,10 @@ export default function UploadDialog({
                 <Info size={14} color="var(--color-text-muted)" style={{ flexShrink: 0, marginTop: 2 }} />
                 <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
                   <p style={{ fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)', marginBottom: 2 }}>
-                    Supported URL Sources (up to {MAX_URL_SIZE_MB} MB / 2 hrs)
+                    Supported URL Sources (up to {maxUrlSizeMb} MB / {maxDurationHoursLabel})
                   </p>
                   <p>
-                    Publicly accessible video links (YouTube, Vimeo, and compatible sites where downloading is permitted), direct MP4/WebM/MP3/WAV/M4A/OGG/FLAC URLs, public HLS/DASH streams, and Podcast RSS feeds. Private, login-gated, paywalled, DRM-protected, and live streams are not supported.
+                    Public YouTube links (watch, youtu.be, and Shorts), Vimeo, compatible public sites, direct MP4/WebM/MP3/WAV/M4A/OGG/FLAC URLs, public HLS/DASH streams, and Podcast RSS feeds. Private, login-gated, paywalled, DRM-protected, and live streams are not supported.
                   </p>
                 </div>
               </div>

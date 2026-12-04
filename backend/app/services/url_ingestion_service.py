@@ -1,10 +1,11 @@
 import ipaddress
 import logging
+import os
 from pathlib import Path
 import re
 import socket
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
-from urllib.parse import urlparse, urljoin
+from urllib.parse import parse_qs, urlparse, urljoin
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -70,14 +71,70 @@ DIRECT_URL_EXTENSIONS: Set[str] = SUPPORTED_EXTENSIONS | {".webm", ".ogg", ".fla
 STREAM_MANIFEST_EXTENSIONS: Set[str] = {".m3u8", ".mpd"}
 
 # Regex patterns for platform source detection
+YOUTUBE_ID_RE = re.compile(r"^[\w-]{11}$")
 YOUTUBE_REGEX = re.compile(
-    r"^https?:\/\/(?:(?:www|m)\.)?(?:youtube\.com\/(?:watch\?v=|embed\/|v\/|shorts\/)|youtu\.be\/)([\w-]{11})",
+    r"^https?:\/\/(?:(?:www|m|music)\.)?(?:youtube\.com\/(?:watch\?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([\w-]{11})",
     re.IGNORECASE,
 )
 TED_REGEX = re.compile(
     r"^https?:\/\/(?:www\.)?ted\.com\/talks\/([\w-]+)",
     re.IGNORECASE,
 )
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    """
+    Safely extract a valid 11-character YouTube video ID from standard watch,
+    shortened youtu.be, shorts, embed, live, or music URLs regardless of query parameter order.
+    """
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower().strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    for sub in ("m.", "music."):
+        if host.startswith(sub) and host[len(sub):] == "youtube.com":
+            host = "youtube.com"
+            break
+
+    path_parts = [p for p in parsed.path.split("/") if p]
+    if host == "youtu.be":
+        if path_parts and YOUTUBE_ID_RE.match(path_parts[0]):
+            return path_parts[0]
+        return None
+
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        if parsed.path in ("/watch", "/watch/"):
+            qs = parse_qs(parsed.query)
+            vid = (qs.get("v") or [None])[0]
+            if isinstance(vid, str) and YOUTUBE_ID_RE.match(vid):
+                return vid
+            return None
+        if len(path_parts) >= 2 and path_parts[0].lower() in ("shorts", "embed", "v", "live"):
+            if YOUTUBE_ID_RE.match(path_parts[1]):
+                return path_parts[1]
+            return None
+    return None
+
+
+def _is_youtube_host(hostname: Optional[str]) -> bool:
+    if not hostname:
+        return False
+    host = hostname.lower().strip(".")
+    return host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com") or host.endswith(".youtu.be")
+
+
+def normalize_youtube_url(url: str) -> str:
+    """Validate and canonicalize public YouTube URLs safely."""
+    video_id = extract_youtube_video_id(url)
+    if not video_id:
+        raise ValueError(
+            "Invalid YouTube URL: could not find a valid 11-character video ID. "
+            "Use a link such as https://www.youtube.com/watch?v=VIDEO_ID, https://youtu.be/VIDEO_ID, or /shorts/VIDEO_ID."
+        )
+    return f"https://www.youtube.com/watch?v={video_id}"
 
 
 # ---------------------------------------------------------
@@ -214,6 +271,9 @@ def validate_url_security(url: str) -> str:
                 f"URL host '{hostname}' resolves to restricted internal/private IP address: {ip_obj}. Access denied."
             )
 
+    if _is_youtube_host(hostname):
+        return normalize_youtube_url(clean_url)
+
     return clean_url
 
 
@@ -240,7 +300,7 @@ def classify_source_url(url: str) -> str:
     parsed = urlparse(url)
     path_lower = parsed.path.lower()
 
-    if YOUTUBE_REGEX.match(url):
+    if extract_youtube_video_id(url) or YOUTUBE_REGEX.match(url):
         return "youtube"
 
     if TED_REGEX.match(url):
@@ -797,8 +857,11 @@ def ingest_from_url(
         result["source_url"] = safe_url
 
         if category == "youtube":
-            match = YOUTUBE_REGEX.match(safe_url)
-            result["video_id"] = match.group(1) if match else "unknown"
+            vid = extract_youtube_video_id(safe_url)
+            if not vid:
+                match = YOUTUBE_REGEX.match(safe_url)
+                vid = match.group(1) if match else "unknown"
+            result["video_id"] = vid
         elif category == "ted":
             match = TED_REGEX.match(safe_url)
             result["talk_slug"] = match.group(1) if match else "unknown"

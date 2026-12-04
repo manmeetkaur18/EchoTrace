@@ -64,6 +64,7 @@ class MediaUploadResponse(BaseModel):
     file_size: int
     media_type: str
     status: Optional[str] = "processing"
+    progress_percent: Optional[int] = None
     stream_token: Optional[str] = None
 
 
@@ -78,6 +79,7 @@ class RecordingStatusResponse(BaseModel):
     chunk_count: int = 0
     error_message: Optional[str] = None
     processing_stage: Optional[str] = None
+    progress_percent: Optional[int] = None
     source_url: Optional[str] = None
     thumbnail_url: Optional[str] = None
     platform: Optional[str] = None
@@ -133,10 +135,40 @@ class UrlPreviewResponse(BaseModel):
     platform: str
     title: Optional[str] = None
     thumbnail_url: Optional[str] = None
+    uploader: Optional[str] = None
     duration_seconds: Optional[float] = None
     media_type: str = "video"
     is_live: bool = False
     reason: Optional[str] = None
+
+
+_STAGE_PROGRESS_PERCENT = {
+    "queued": 5,
+    "validating_url": 12,
+    "fetching_metadata": 22,
+    "downloading_media": 38,
+    "normalizing_media": 48,
+    "extracting_audio": 58,
+    "transcribing": 75,
+    "chunking_transcript": 86,
+    "generating_embeddings": 93,
+    "ready": 100,
+    "completed": 100,
+}
+
+
+def _compute_job_progress(status_val: Optional[str], processing_stage: Optional[str]) -> Optional[int]:
+    if status_val == "ready":
+        return 100
+    if status_val == "failed":
+        return None
+    if processing_stage and processing_stage in _STAGE_PROGRESS_PERCENT:
+        return _STAGE_PROGRESS_PERCENT[processing_stage]
+    if status_val == "processing":
+        return 15
+    if status_val == "uploaded":
+        return 5
+    return None
 
 
 # ---------------------------------------------------------
@@ -280,6 +312,7 @@ async def upload_media(
         media_type=saved_media["media_type"],
         file_size=saved_media["file_size"],
         status="processing",
+        processing_stage="queued",
         owner_user_id=current_user["id"],
     )
 
@@ -291,6 +324,7 @@ async def upload_media(
 
     meta = get_recording_meta(recording_id)
     current_status = meta.get("status", "processing") if meta else "processing"
+    current_stage = meta.get("processing_stage", "queued") if meta else "queued"
 
     return MediaUploadResponse(
         success=True,
@@ -301,6 +335,7 @@ async def upload_media(
         file_size=saved_media["file_size"],
         media_type=saved_media["media_type"],
         status=current_status,
+        progress_percent=_compute_job_progress(current_status, current_stage),
         stream_token=create_stream_token(current_user["id"], recording_id),
     )
 
@@ -363,6 +398,7 @@ async def complete_chunked_upload_endpoint(
         media_type=saved_media["media_type"],
         file_size=saved_media["file_size"],
         status="processing",
+        processing_stage="queued",
         owner_user_id=current_user["id"],
     )
 
@@ -373,6 +409,7 @@ async def complete_chunked_upload_endpoint(
 
     meta = get_recording_meta(recording_id)
     current_status = meta.get("status", "processing") if meta else "processing"
+    current_stage = meta.get("processing_stage", "queued") if meta else "queued"
 
     return MediaUploadResponse(
         success=True,
@@ -383,6 +420,7 @@ async def complete_chunked_upload_endpoint(
         file_size=saved_media["file_size"],
         media_type=saved_media["media_type"],
         status=current_status,
+        progress_percent=_compute_job_progress(current_status, current_stage),
         stream_token=create_stream_token(current_user["id"], recording_id),
     )
 
@@ -480,9 +518,12 @@ async def ingest_url_endpoint(
         if existing:
             return {
                 "success": True,
+                "job_id": existing["recording_id"],
                 "recording_id": existing["recording_id"],
                 "message": "This URL is already imported or currently processing.",
                 "status": existing["status"],
+                "processing_stage": existing.get("processing_stage"),
+                "progress_percent": _compute_job_progress(existing.get("status"), existing.get("processing_stage")),
                 "deduplicated": True,
             }
 
@@ -532,11 +573,16 @@ async def ingest_url_endpoint(
         )
 
     meta = get_recording_meta(rec_id)
+    cur_status = meta.get("status", "processing") if meta else "processing"
+    cur_stage = meta.get("processing_stage", "validating_url") if meta else "validating_url"
     return {
         "success": True,
+        "job_id": rec_id,
         "recording_id": rec_id,
         "message": f"URL ingestion initiated for recording '{rec_id}'.",
-        "status": meta.get("status", "processing") if meta else "processing",
+        "status": cur_status,
+        "processing_stage": cur_stage,
+        "progress_percent": _compute_job_progress(cur_status, cur_stage),
         "deduplicated": False,
     }
 
@@ -627,6 +673,7 @@ async def list_recordings(
     return [
         RecordingStatusResponse(
             **r,
+            progress_percent=_compute_job_progress(r.get("status"), r.get("processing_stage")),
             stream_token=create_stream_token(current_user["id"], r["recording_id"]),
         )
         for r in records
@@ -653,6 +700,7 @@ async def get_status(
     meta = require_owned_recording(recording_id, current_user["id"])
     return RecordingStatusResponse(
         **meta,
+        progress_percent=_compute_job_progress(meta.get("status"), meta.get("processing_stage")),
         stream_token=create_stream_token(current_user["id"], meta["recording_id"]),
     )
 

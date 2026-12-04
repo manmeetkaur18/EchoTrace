@@ -1,5 +1,7 @@
 import json
 import logging
+import math
+import os
 import shutil
 import subprocess
 import sys
@@ -22,12 +24,46 @@ UPLOAD_DIR = resolve_data_dir() / "uploads"
 # ---------------------------------------------------------
 # Configurable Limits & Security Constants
 # ---------------------------------------------------------
-MAX_DOWNLOAD_SIZE_BYTES: int = 100 * 1024 * 1024  # 100 MB
-MAX_VIDEO_DURATION_SECONDS: float = 7200.0        # 2 hours max
-YTDLP_METADATA_TIMEOUT_SECONDS: float = 30.0
-YTDLP_DOWNLOAD_TIMEOUT_SECONDS: float = 180.0
-FFMPEG_NORMALIZE_TIMEOUT_SECONDS: float = 180.0
+MAX_DOWNLOAD_SIZE_BYTES: int = 100 * 1024 * 1024  # Legacy direct-download default (100 MB)
+_INITIAL_MAX_DOWNLOAD_SIZE_BYTES: int = MAX_DOWNLOAD_SIZE_BYTES
+DEFAULT_MAX_URL_DOWNLOAD_SIZE_MB: int = 600       # Supports compact video/audio downloads up to 3 hours
+MAX_VIDEO_DURATION_SECONDS: float = 10800.0       # 3 hours (10,800 seconds) max
+_INITIAL_MAX_VIDEO_DURATION_SECONDS: float = MAX_VIDEO_DURATION_SECONDS
+YTDLP_METADATA_TIMEOUT_SECONDS: float = 45.0
+YTDLP_DOWNLOAD_TIMEOUT_SECONDS: float = 900.0     # 15 minutes for long 1-3h videos
+FFMPEG_NORMALIZE_TIMEOUT_SECONDS: float = 900.0   # 15 minutes for long media normalization
 MAX_CONCURRENT_DOWNLOADS: int = 3
+MIN_FREE_DISK_BYTES: int = 100 * 1024 * 1024      # Require at least 100 MB free before starting downloads
+
+
+def get_max_video_duration_seconds() -> float:
+    """Resolve max video duration in seconds (default 10,800s = 3 hours; honors test patches)."""
+    if MAX_VIDEO_DURATION_SECONDS != _INITIAL_MAX_VIDEO_DURATION_SECONDS:
+        return float(MAX_VIDEO_DURATION_SECONDS)
+    raw = os.getenv("MAX_VIDEO_DURATION_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if math.isfinite(parsed) and parsed >= 60.0:
+                return parsed
+        except ValueError:
+            pass
+    return MAX_VIDEO_DURATION_SECONDS
+
+
+def get_max_ytdlp_download_size_bytes() -> int:
+    """Resolve max download size for yt-dlp / long URL sources (default 600 MB)."""
+    if MAX_DOWNLOAD_SIZE_BYTES != _INITIAL_MAX_DOWNLOAD_SIZE_BYTES:
+        return int(MAX_DOWNLOAD_SIZE_BYTES)
+    raw = os.getenv("MAX_URL_DOWNLOAD_SIZE_MB", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 50:
+                return parsed * 1024 * 1024
+        except ValueError:
+            pass
+    return DEFAULT_MAX_URL_DOWNLOAD_SIZE_MB * 1024 * 1024
 
 # Concurrency limiter across active external URL downloads
 _DOWNLOAD_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
@@ -113,6 +149,7 @@ class SourceMetadata:
     availability: str
     title: Optional[str] = None
     thumbnail_url: Optional[str] = None
+    uploader: Optional[str] = None
     duration_seconds: Optional[float] = None
     media_type: str = "video"
     is_live: bool = False
@@ -129,6 +166,7 @@ class SourceMetadata:
             "platform": self.platform,
             "title": self.title,
             "thumbnail_url": self.thumbnail_url,
+            "uploader": self.uploader,
             "duration_seconds": self.duration_seconds,
             "media_type": self.media_type,
             "is_live": self.is_live,
@@ -318,6 +356,17 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
     if any(k in low for k in ("drm", "widevine", "fairplay", "this video is drm protected")):
         return AccessRestrictedError(
             f"This {platform} media is DRM-protected and cannot be downloaded."
+        )
+
+    # 1b. YouTube automated cloud-IP bot-check (distinct from private/members/DRM)
+    if any(k in low for k in (
+        "sign in to confirm you're not a bot",
+        "sign in to confirm you’re not a bot",
+        "confirm you're not a bot",
+        "confirm you are not a bot",
+    )):
+        return TemporarilyUnavailableError(
+            f"{platform.capitalize()} blocked automated access from the server IP ('Sign in to confirm you're not a bot'). Try another public video or upload the file directly."
         )
 
     # 2. Private, authentication, paywall, age, or geo-restriction
@@ -589,7 +638,9 @@ class YtDlpProvider(BaseURLProvider):
 
     @staticmethod
     def _base_flags() -> List[str]:
-        return [
+        from app.services.audio_service import resolve_ffmpeg_executable
+
+        flags = [
             sys.executable,
             "-m",
             "yt_dlp",
@@ -601,6 +652,59 @@ class YtDlpProvider(BaseURLProvider):
             "--retries", "2",
             "--no-warnings",
         ]
+        ffmpeg_exe = resolve_ffmpeg_executable()
+        if ffmpeg_exe and ffmpeg_exe != "ffmpeg":
+            flags.extend(["--ffmpeg-location", ffmpeg_exe])
+        node_bin = shutil.which("node")
+        if node_bin:
+            flags.extend(["--js-runtimes", f"node:{node_bin}"])
+        cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+        if cookies_path and Path(cookies_path).is_file():
+            flags.extend(["--cookies", cookies_path])
+        return flags
+
+    def _run_ytdlp_with_fallback(
+        self,
+        cmd_tail: List[str],
+        timeout_seconds: float,
+        platform: str,
+    ) -> subprocess.CompletedProcess:
+        cmd = self._base_flags() + cmd_tail
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+            timeout=timeout_seconds,
+        )
+        if proc.returncode != 0 and platform == "youtube":
+            err_low = (proc.stderr or "").lower()
+            if any(
+                k in err_low
+                for k in (
+                    "sign in to confirm",
+                    "not a bot",
+                    "requested format is not available",
+                    "failed to extract any player response",
+                    "unable to extract player",
+                )
+            ):
+                logger.info("Retrying public YouTube extraction using fallback player_client profile...")
+                fallback_cmd = (
+                    self._base_flags()
+                    + ["--extractor-args", "youtube:player_client=android_vr,ios,tv"]
+                    + cmd_tail
+                )
+                proc = subprocess.run(
+                    fallback_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=timeout_seconds,
+                )
+        return proc
 
     def _validate_extracted_urls(self, info: Dict[str, Any]) -> None:
         """Re-validates extracted stream/media URLs and protocols inside yt-dlp JSON against SSRF."""
@@ -631,20 +735,17 @@ class YtDlpProvider(BaseURLProvider):
         safe_url = url_ingestion_service.validate_url_security(url)
         platform = _detect_platform_label(safe_url)
 
-        cmd = self._base_flags() + [
+        cmd_tail = [
             "--dump-single-json",
             "--skip-download",
             safe_url,
         ]
 
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                shell=False,
-                timeout=YTDLP_METADATA_TIMEOUT_SECONDS,
+            proc = self._run_ytdlp_with_fallback(
+                cmd_tail=cmd_tail,
+                timeout_seconds=YTDLP_METADATA_TIMEOUT_SECONDS,
+                platform=platform,
             )
         except subprocess.TimeoutExpired as exc:
             raise TemporarilyUnavailableError(
@@ -681,10 +782,12 @@ class YtDlpProvider(BaseURLProvider):
 
         duration_raw = info.get("duration")
         duration_sec = float(duration_raw) if isinstance(duration_raw, (int, float)) and not isinstance(duration_raw, bool) else None
-        if duration_sec is not None and duration_sec > MAX_VIDEO_DURATION_SECONDS:
-            max_mins = int(MAX_VIDEO_DURATION_SECONDS // 60)
+        max_duration = get_max_video_duration_seconds()
+        if duration_sec is not None and duration_sec > max_duration:
+            max_hours = max_duration / 3600.0
+            label = f"{max_hours:.0f} hours ({int(max_duration):,} seconds)" if max_hours.is_integer() else f"{int(max_duration // 60)} minutes"
             raise URLSourceError(
-                f"Media duration exceeds the maximum allowed limit of {max_mins} minutes.",
+                f"Media duration exceeds the maximum allowed limit of {label}.",
                 availability=AVAILABILITY_UNSUPPORTED,
                 retryable=False,
             )
@@ -698,6 +801,8 @@ class YtDlpProvider(BaseURLProvider):
         if isinstance(thumb, str) and not thumb.startswith(("http://", "https://")):
             thumb = None
 
+        uploader = str(info.get("uploader") or info.get("channel") or info.get("artist") or "").strip() or None
+
         return SourceMetadata(
             url=safe_url,
             provider=self.name,
@@ -705,6 +810,7 @@ class YtDlpProvider(BaseURLProvider):
             availability=AVAILABILITY_SUPPORTED,
             title=str(info.get("title") or "").strip() or None,
             thumbnail_url=thumb,
+            uploader=uploader,
             duration_seconds=duration_sec,
             media_type=media_type,
             is_live=False,
@@ -729,20 +835,35 @@ class YtDlpProvider(BaseURLProvider):
         if progress_callback:
             progress_callback("downloading_media")
 
-        max_mb = MAX_DOWNLOAD_SIZE_BYTES // (1024 * 1024)
+        max_download_bytes = get_max_ytdlp_download_size_bytes()
+        max_mb = max_download_bytes // (1024 * 1024)
         format_spec = (
-            f"bv*[ext=mp4][filesize<={max_mb}M]+ba[ext=m4a]"
+            f"bv*[height<=480][ext=mp4][filesize<={max_mb}M]+ba[ext=m4a]"
+            f"/b[height<=480][ext=mp4][filesize<={max_mb}M]"
+            f"/bv*[height<=360][ext=mp4]+ba[ext=m4a]"
             f"/b[ext=mp4][filesize<={max_mb}M]"
-            f"/b[filesize<={max_mb}M]"
+            f"/ba[ext=m4a][filesize<={max_mb}M]"
             f"/ba[filesize<={max_mb}M]"
-            f"/b"
+            f"/ba/b"
         )
+
+        target_upload_dir = url_ingestion_service.get_upload_dir()
+        target_upload_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            usage = shutil.disk_usage(target_upload_dir)
+            if usage.free < MIN_FREE_DISK_BYTES:
+                raise DownloadFailedError(
+                    "Insufficient temporary disk space on server to download this media.",
+                    retryable=False,
+                )
+        except OSError:
+            pass
 
         with tempfile.TemporaryDirectory(prefix=f"echotrace_ytdlp_{recording_id}_") as tmp_dir:
             tmp_path = Path(tmp_dir)
             out_template = str(tmp_path / f"{recording_id}.%(ext)s")
 
-            cmd = self._base_flags() + [
+            cmd_tail = [
                 "--max-filesize", f"{max_mb}M",
                 "-f", format_spec,
                 "--merge-output-format", "mp4",
@@ -752,13 +873,10 @@ class YtDlpProvider(BaseURLProvider):
 
             with _DOWNLOAD_SEMAPHORE:
                 try:
-                    proc = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        shell=False,
-                        timeout=YTDLP_DOWNLOAD_TIMEOUT_SECONDS,
+                    proc = self._run_ytdlp_with_fallback(
+                        cmd_tail=cmd_tail,
+                        timeout_seconds=YTDLP_DOWNLOAD_TIMEOUT_SECONDS,
+                        platform=meta.platform,
                     )
                 except subprocess.TimeoutExpired as exc:
                     raise TemporarilyUnavailableError(
@@ -790,17 +908,17 @@ class YtDlpProvider(BaseURLProvider):
             file_size = downloaded_file.stat().st_size
             if file_size == 0:
                 raise DownloadFailedError("Downloaded file is empty (0 bytes).", retryable=True)
-            if file_size > MAX_DOWNLOAD_SIZE_BYTES:
+            if file_size > max_download_bytes:
                 raise DownloadFailedError(
                     f"Downloaded media size ({file_size / (1024 * 1024):.2f} MB) exceeds maximum allowed limit of {max_mb} MB.",
                     retryable=False,
                 )
 
-            target_upload_dir = url_ingestion_service.get_upload_dir()
             final_path, final_ext, media_type = normalize_downloaded_media(
                 source_path=downloaded_file,
                 recording_id=recording_id,
                 target_dir=target_upload_dir,
+                max_bytes=max_download_bytes,
             )
 
         meta.media_type = media_type

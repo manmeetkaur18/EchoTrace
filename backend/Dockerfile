@@ -9,9 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install FFmpeg (includes ffprobe) for audio extraction, duration probing, and normalization
+# Install FFmpeg (includes ffprobe) and Node.js (JS runtime for yt-dlp public YouTube extraction)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies first for better layer caching

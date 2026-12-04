@@ -1,3 +1,4 @@
+import importlib.util
 import inspect
 import logging
 import os
@@ -13,7 +14,7 @@ from app.api.media import router as media_router
 from app.routers.auth import router as auth_router
 from app.routers.public import router as public_router
 from app.routers.rag import router as rag_router
-from app.services.audio_service import resolve_ffmpeg_executable
+from app.services.audio_service import get_max_video_duration_seconds, resolve_ffmpeg_executable
 from app.services.media_service import get_max_upload_size_mb
 from app.services.registry_service import is_production_env
 
@@ -142,5 +143,7 @@ def health_check():
         "environment": "production" if is_production_env() else "development",
         "cors_configured": bool(origins or regex),
         "max_upload_size_mb": get_max_upload_size_mb(),
+        "max_duration_seconds": int(get_max_video_duration_seconds()),
         "ffmpeg_available": bool(shutil.which("ffmpeg") or ffmpeg_bin != "ffmpeg"),
+        "yt_dlp_available": importlib.util.find_spec("yt_dlp") is not None,
     }

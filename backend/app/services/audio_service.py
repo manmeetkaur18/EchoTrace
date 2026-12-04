@@ -1,5 +1,6 @@
 import logging
 import math
+import os
 import re
 import shutil
 from pathlib import Path
@@ -59,13 +60,33 @@ def _get_duration_via_ffmpeg(input_path: Path) -> float:
 # Configuration & Directory Resolution
 # ---------------------------------------------------------
 # Maximum time (in seconds) allowed for FFmpeg to extract audio before timing out
-FFMPEG_TIMEOUT_SECONDS = 600  # 10 minutes
+FFMPEG_TIMEOUT_SECONDS = 900  # 15 minutes (supports up to 3-hour media)
 
 # Timeout for FFprobe duration queries
 FFPROBE_TIMEOUT_SECONDS = 30  # 30 seconds
 
 # Timeout per FFmpeg segment slice extraction
 FFMPEG_SEGMENT_TIMEOUT_SECONDS = 300  # 5 minutes per segment
+
+# Maximum accepted media duration: 3 hours (10,800 seconds)
+DEFAULT_MAX_VIDEO_DURATION_SECONDS = 10800.0
+_INITIAL_MAX_VIDEO_DURATION_SECONDS = DEFAULT_MAX_VIDEO_DURATION_SECONDS
+MAX_VIDEO_DURATION_SECONDS = _INITIAL_MAX_VIDEO_DURATION_SECONDS
+
+
+def get_max_video_duration_seconds() -> float:
+    """Resolve maximum accepted media duration in seconds (default 10,800s = 3 hours)."""
+    if MAX_VIDEO_DURATION_SECONDS != _INITIAL_MAX_VIDEO_DURATION_SECONDS:
+        return float(MAX_VIDEO_DURATION_SECONDS)
+    raw = os.getenv("MAX_VIDEO_DURATION_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if math.isfinite(parsed) and parsed >= 60.0:
+                return parsed
+        except ValueError:
+            logger.warning("Invalid MAX_VIDEO_DURATION_SECONDS=%r; using %.1fs.", raw, DEFAULT_MAX_VIDEO_DURATION_SECONDS)
+    return DEFAULT_MAX_VIDEO_DURATION_SECONDS
 
 # Conservative maximum segment size: 20 MB (Groq upload limit is 25 MB)
 MAX_SEGMENT_SIZE_BYTES = 20_000_000
@@ -276,10 +297,15 @@ def split_audio_into_segments(
             f"overlap ({ovl}s) must be strictly less than segment_duration ({seg_dur}s)."
         )
 
-    # 2. Extract media duration via FFprobe
+    # 2. Extract media duration via FFprobe and enforce 3-hour (10,800s) cap
     total_duration = get_media_duration(input_path)
     if total_duration <= 0.0:
         raise ValueError(f"Invalid media duration for '{input_path.name}': {total_duration}")
+    max_duration = get_max_video_duration_seconds()
+    if total_duration > max_duration:
+        raise ValueError(
+            f"Media duration ({total_duration:.0f}s) exceeds the maximum allowed limit of 3 hours ({int(max_duration)} seconds)."
+        )
 
     segments: List[Tuple[Path, float, float]] = []
     created_files: List[Path] = []

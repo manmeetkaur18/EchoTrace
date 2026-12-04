@@ -109,12 +109,14 @@ function AppContent() {
     };
   }, []);
 
-  // Periodic background refresh when logged in
+  // Periodic background refresh when logged in (poll faster while any job is active)
+  const hasProcessingRecording = recordings.some((r) => r.status === 'processing' || r.status === 'uploaded');
   useEffect(() => {
     if (!user) return;
-    const interval = setInterval(() => refreshRecordings(user), 15000);
+    const pollMs = hasProcessingRecording ? 4000 : 15000;
+    const interval = setInterval(() => refreshRecordings(user), pollMs);
     return () => clearInterval(interval);
-  }, [user, refreshRecordings]);
+  }, [user, hasProcessingRecording, refreshRecordings]);
 
   // Keep system theme synced when user selects 'system' appearance
   useEffect(() => {
@@ -465,6 +467,8 @@ function AppContent() {
         open={Boolean(user) && isUploadOpen}
         initialTab={uploadInitialTab}
         maxUploadSizeMb={publicOverview?.public_capabilities?.max_upload_size_mb}
+        maxDurationSeconds={publicOverview?.public_capabilities?.max_duration_seconds}
+        maxUrlDownloadSizeMb={publicOverview?.public_capabilities?.max_url_download_size_mb}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={handleUploadSuccess}
       />

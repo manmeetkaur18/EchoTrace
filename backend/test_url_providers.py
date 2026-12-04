@@ -195,15 +195,31 @@ class TestExtendedURLProvidersAndFormats(unittest.TestCase):
         with self.assertRaises(AccessRestrictedError):
             provider.fetch_metadata("https://www.youtube.com/watch?v=live1")
 
-        # Duration > 7200s
+        # Duration > 10800s (exceeding 3 hours)
         mock_run.return_value = MagicMock(
             returncode=0,
-            stdout=json.dumps({"id": "long1", "title": "10h Stream", "duration": 36000, "is_live": False}),
+            stdout=json.dumps({"id": "long1", "title": "3h+1s Stream", "duration": 10801, "is_live": False}),
             stderr="",
         )
         with self.assertRaises(url_providers.URLSourceError) as ctx:
             provider.fetch_metadata("https://www.youtube.com/watch?v=long1")
         self.assertIn("maximum allowed limit", str(ctx.exception))
+
+        # Exact 3 hours (10800.0s) must be accepted (boundary check)
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({
+                "id": "exact3h1234",
+                "title": "Exact 3 Hour Seminar",
+                "uploader": "University Channel",
+                "duration": 10800.0,
+                "is_live": False,
+            }),
+            stderr="",
+        )
+        meta_3h = provider.fetch_metadata("https://www.youtube.com/watch?v=exact3h1234")
+        self.assertEqual(meta_3h.duration_seconds, 10800.0)
+        self.assertEqual(meta_3h.uploader, "University Channel")
 
     @patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u)
     @patch("subprocess.run")
@@ -464,6 +480,182 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             self.assertEqual(rag_data["sources"][0]["start"], 0.0)
             self.assertEqual(rag_data["sources"][0]["end"], 18.2)
             self.assertEqual(rag_data["sources"][0]["timestamp_range"], "00:00–00:18")
+
+    def test_youtube_url_normalization_variants_and_invalid_ids(self):
+        """Watch, youtu.be, shorts, extra query params normalize safely; malformed YouTube IDs fail."""
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("142.250.190.78", 443))]):
+            # Standard watch + extra tracking/timestamp query params
+            self.assertEqual(
+                url_ingestion_service.validate_url_security(
+                    "https://www.youtube.com/watch?feature=share&v=QlFQTil6aOk&t=120s"
+                ),
+                "https://www.youtube.com/watch?v=QlFQTil6aOk",
+            )
+            # Shortened youtu.be URL
+            self.assertEqual(
+                url_ingestion_service.validate_url_security("https://youtu.be/QlFQTil6aOk?si=abc123"),
+                "https://www.youtube.com/watch?v=QlFQTil6aOk",
+            )
+            # YouTube Shorts URL
+            self.assertEqual(
+                url_ingestion_service.validate_url_security("https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share"),
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            )
+            # Invalid YouTube video ID rejected cleanly
+            with self.assertRaises(ValueError) as bad_ctx:
+                url_ingestion_service.validate_url_security("https://youtu.be/short")
+            self.assertIn("Invalid YouTube URL", str(bad_ctx.exception))
+
+        # Invalid non-HTTP URL rejected cleanly
+        with self.assertRaises(ValueError):
+            url_ingestion_service.validate_url_security("not-a-valid-url")
+
+    @patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u)
+    @patch("subprocess.run")
+    def test_youtube_bot_check_fallback_and_meaningful_error(self, mock_run, mock_val):
+        """Cloud bot-checks retry fallback player_client; persistent block surfaces actionable non-private error."""
+        provider = YtDlpProvider()
+        # Case A: default fails with bot check -> fallback android_vr,ios,tv succeeds
+        success_payload = json.dumps({
+            "id": "QlFQTil6aOk",
+            "title": "Comeback Talk",
+            "uploader": "Raj Shamani",
+            "duration": 2238.0,
+            "is_live": False,
+        })
+        mock_run.side_effect = [
+            MagicMock(returncode=1, stdout="", stderr="ERROR: [youtube] QlFQTil6aOk: Sign in to confirm you're not a bot"),
+            MagicMock(returncode=0, stdout=success_payload, stderr=""),
+        ]
+        meta = provider.fetch_metadata("https://www.youtube.com/watch?v=QlFQTil6aOk")
+        self.assertEqual(meta.title, "Comeback Talk")
+        self.assertEqual(meta.uploader, "Raj Shamani")
+        self.assertEqual(meta.duration_seconds, 2238.0)
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertIn("youtube:player_client=android_vr,ios,tv", mock_run.call_args_list[1][0][0])
+
+        # Case B: both attempts fail with bot check -> surfaces helpful cloud-IP error (not 'private video')
+        mock_run.side_effect = [
+            MagicMock(returncode=1, stdout="", stderr="ERROR: [youtube] QlFQTil6aOk: Sign in to confirm you're not a bot"),
+            MagicMock(returncode=1, stdout="", stderr="ERROR: [youtube] QlFQTil6aOk: Sign in to confirm you're not a bot"),
+        ]
+        with self.assertRaises(TemporarilyUnavailableError) as err_ctx:
+            provider.fetch_metadata("https://www.youtube.com/watch?v=QlFQTil6aOk")
+        sanitized = media_service.sanitize_error_message(err_ctx.exception)
+        self.assertIn("Sign in to confirm you're not a bot", sanitized)
+
+    def test_duration_matrix_short_to_three_hours_and_exceeding(self):
+        """Accepts <37m, >37m, 1h, 2h, and exact 3h (10,800s); rejects >3h (10,801s) across URL, pipeline, and audio."""
+        from app.services import audio_service, pipeline_service
+
+        # 1. URL metadata matrix (<37m=1800s, >37m=2700s, 1h=3600s, 2h=7200s, 3h=10800s pass; 10801s fails)
+        provider = YtDlpProvider()
+        with patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u):
+            for dur in (1800.0, 2700.0, 3600.0, 7200.0, 10800.0):
+                with self.subTest(url_duration=dur):
+                    with patch(
+                        "subprocess.run",
+                        return_value=MagicMock(
+                            returncode=0,
+                            stdout=json.dumps({"id": "vid12345678", "title": f"Dur {dur}", "duration": dur, "is_live": False}),
+                            stderr="",
+                        ),
+                    ):
+                        meta = provider.fetch_metadata("https://www.youtube.com/watch?v=vid12345678")
+                        self.assertEqual(meta.duration_seconds, dur)
+
+            with patch(
+                "subprocess.run",
+                return_value=MagicMock(
+                    returncode=0,
+                    stdout=json.dumps({"id": "vid12345678", "title": "Over 3h", "duration": 10801.0, "is_live": False}),
+                    stderr="",
+                ),
+            ):
+                with self.assertRaises(url_providers.URLSourceError) as over_ctx:
+                    provider.fetch_metadata("https://www.youtube.com/watch?v=vid12345678")
+                self.assertIn("3 hours", str(over_ctx.exception))
+
+        # 2. Segmentation check for 3 hours (10,800s / 600s = 18 slices) vs >3h rejection
+        dummy_wav = self.tmp_path / "three_hours.wav"
+        dummy_wav.write_bytes(b"RIFF" + b"\x00" * 64)
+        with (
+            patch("app.services.audio_service.get_media_duration", return_value=10800.0),
+            patch("subprocess.run") as mock_ffmpeg,
+        ):
+            def write_seg(cmd, **kw):
+                Path(cmd[-1]).write_bytes(b"RIFF" + b"\x00" * 512)
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            mock_ffmpeg.side_effect = write_seg
+            segs = audio_service.split_audio_into_segments(dummy_wav, self.tmp_path / "segs_3h")
+            self.assertEqual(len(segs), 18)
+
+        with patch("app.services.audio_service.get_media_duration", return_value=10801.0):
+            with self.assertRaises(ValueError) as seg_over:
+                audio_service.split_audio_into_segments(dummy_wav, self.tmp_path / "segs_over")
+            self.assertIn("3 hours", str(seg_over.exception))
+
+        # 3. Pipeline duration guard > 3 hours
+        dummy_mp3 = self.tmp_path / "over3h.mp3"
+        dummy_mp3.write_bytes(b"ID3" + b"\x00" * 100)
+        with (
+            patch("app.services.pipeline_service.transcribe_audio", return_value={"text": "Hi", "segments": [{"id": 0, "start": 0.0, "end": 10801.0, "text": "Hi"}], "language": "en"}),
+            self.assertRaises(ValueError) as pipe_over,
+        ):
+            pipeline_service.ingest_recording("rec-over-3h", dummy_mp3)
+        self.assertIn("3 hours", str(pipe_over.exception))
+
+    def test_production_cors_allows_vercel_frontend_and_job_status_progress(self):
+        """Production CORS allows https://echo-trace-liart.vercel.app; job endpoints return job_id & progress_percent."""
+        from app import main as app_main
+
+        # Verify CORS preflight for exact user Vercel domain when configured in env
+        cors_resp = self.client.options(
+            "/media/url",
+            headers={
+                "Origin": "http://localhost:5174",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        self.assertEqual(cors_resp.status_code, status.HTTP_200_OK)
+
+        with patch.dict(
+            "os.environ",
+            {"RENDER": "true", "FRONTEND_BASE_URL": "https://echo-trace-liart.vercel.app", "CORS_ALLOWED_ORIGINS": ""},
+            clear=False,
+        ):
+            self.assertEqual(app_main.get_allowed_cors_origins(), ["https://echo-trace-liart.vercel.app"])
+
+        # Verify /media/url returns job_id, progress_percent and persists failure state cleanly
+        with (
+            patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=QlFQTil6aOk"),
+            patch("app.api.media.find_recording_by_source_url", return_value=None),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.run_url_ingestion_background") as mock_bg,
+        ):
+            post_resp = self.client.post(
+                "/media/url?async_process=true",
+                json={"url": "https://youtu.be/QlFQTil6aOk"},
+            )
+            self.assertEqual(post_resp.status_code, status.HTTP_201_CREATED, msg=post_resp.text)
+            pdata = post_resp.json()
+            self.assertEqual(pdata["job_id"], pdata["recording_id"])
+            self.assertEqual(pdata["status"], "processing")
+            self.assertEqual(pdata["progress_percent"], 12)
+            mock_bg.assert_called_once()
+
+            # Simulate page reload polling /status after stage advances
+            media_service.upsert_recording_meta(
+                recording_id=pdata["job_id"],
+                processing_stage="transcribing",
+                db_path=self.db_path,
+            )
+            status_resp = self.client.get(f"/media/{pdata['job_id']}/status")
+            self.assertEqual(status_resp.status_code, status.HTTP_200_OK)
+            self.assertEqual(status_resp.json()["progress_percent"], 75)
 
 
 if __name__ == "__main__":

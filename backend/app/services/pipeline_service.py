@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Union
 
 from app.services.audio_service import (
     extract_audio_from_video,
+    get_max_video_duration_seconds,
     get_media_duration,
     split_audio_into_segments,
 )
@@ -359,6 +360,12 @@ def ingest_recording(
 
         # Language: keep "unknown" unless verified information is provided
         language: str = str(transcription.get("language") or "unknown")
+
+        max_duration = get_max_video_duration_seconds()
+        if duration > max_duration:
+            raise ValueError(
+                f"Media duration ({duration:.0f}s) exceeds the maximum allowed limit of 3 hours ({int(max_duration)} seconds)."
+            )
 
         logger.info(
             "Transcript ready (segments=%d, derived_duration=%.2fs, language=%s).",

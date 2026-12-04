@@ -112,9 +112,13 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
 
     raw_lower = raw.lower()
 
-    # 1. YouTube platform restriction
-    if "youtube" in raw_lower and ("restricted" in raw_lower or "scraping" in raw_lower or "authorized" in raw_lower):
+    # 1. YouTube platform policy / bot verification / access restrictions
+    if "youtube" in raw_lower and ("youtube downloading is restricted" in raw_lower or "unauthorized scraping" in raw_lower):
         return "YouTube downloading is restricted. Please save the audio/video file locally and upload it directly."
+    if "confirm you're not a bot" in raw_lower or "sign in to confirm" in raw_lower or "blocked automated access" in raw_lower:
+        return "YouTube blocked automated download from this server IP ('Sign in to confirm you're not a bot'). Try another public video or upload the file directly."
+    if "was not found or is no longer available" in raw_lower:
+        return "This video was not found, has been removed, or is unavailable."
 
     # 2. TED Talk platform restriction
     if "ted" in raw_lower and ("restricted" in raw_lower or "licensing" in raw_lower or "terms" in raw_lower):
@@ -124,11 +128,13 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
     if "restricted" in raw_lower and ("ip address" in raw_lower or "private" in raw_lower or "internal" in raw_lower or "ssrf" in raw_lower):
         return "The provided URL resolves to a restricted or private network address and cannot be accessed."
 
-    # 4. File size & duration limits / live streams / timeouts
+    # 4. File size, duration limits, disk space, live streams, and timeouts
+    if "no space left" in raw_lower or "disk space" in raw_lower:
+        return "Insufficient temporary disk space on server while processing this recording."
+    if "maximum duration" in raw_lower or ("duration" in raw_lower and "exceeds" in raw_lower):
+        return "Media duration exceeds the maximum allowed limit of 3 hours (10,800 seconds)."
     if "exceed" in raw_lower and ("size" in raw_lower or "limit" in raw_lower or "mb" in raw_lower or "bytes" in raw_lower):
         return "The media file exceeds the maximum allowed file size limit."
-    if "maximum duration" in raw_lower or ("duration" in raw_lower and "exceeds" in raw_lower):
-        return "The media duration exceeds the maximum allowed processing limit."
     if "live stream" in raw_lower or "livestream" in raw_lower:
         return "Live streams are not supported for URL ingestion."
     if "timed out" in raw_lower or "timeout" in raw_lower:

@@ -322,16 +322,33 @@ export default function RecordingWorkspacePage({
 
       {/* Processing Alert Banner */}
       {currentRecording.status === 'processing' && (
-        <div className="alert alert-warning animate-fade-up" style={{ flexShrink: 0 }}>
-          <Loader2 size={16} style={{ animation: 'spin 1s linear infinite', flexShrink: 0, marginTop: 2 }} />
-          <div className="alert-body">
-            <p className="alert-title">
-              {STAGE_LABELS[currentRecording.processing_stage] || 'Preparing your recording'}
-            </p>
-            <p className="alert-message">
-              Creating a searchable transcript and preparing questions and answers. Playback and Q&amp;A will unlock automatically once complete.
-            </p>
+        <div className="alert alert-warning animate-fade-up" style={{ flexShrink: 0, flexDirection: 'column', gap: 'var(--space-2)' }}>
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-3)' }}>
+            <Loader2 size={16} style={{ animation: 'spin 1s linear infinite', flexShrink: 0, marginTop: 2 }} />
+            <div className="alert-body" style={{ flex: 1 }}>
+              <p className="alert-title" style={{ display: 'flex', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
+                <span>{STAGE_LABELS[currentRecording.processing_stage] || 'Preparing your recording'}</span>
+                {typeof currentRecording.progress_percent === 'number' && (
+                  <span>{currentRecording.progress_percent}%</span>
+                )}
+              </p>
+              <p className="alert-message">
+                Downloading, preparing audio, and transcribing in the background. You can refresh safely anytime—playback and Q&amp;A will unlock automatically once complete.
+              </p>
+            </div>
           </div>
+          {typeof currentRecording.progress_percent === 'number' && (
+            <div style={{ width: '100%', height: 5, borderRadius: 999, background: 'var(--color-border-subtle)', overflow: 'hidden' }}>
+              <div
+                style={{
+                  width: `${Math.max(4, Math.min(100, currentRecording.progress_percent))}%`,
+                  height: '100%',
+                  background: 'var(--color-accent)',
+                  transition: 'width 250ms ease',
+                }}
+              />
+            </div>
+          )}
         </div>
       )}
 
