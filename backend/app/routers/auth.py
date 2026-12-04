@@ -33,6 +33,7 @@ from app.services.auth_service import (
     verify_password_reset_token,
 )
 from app.services.email_service import send_password_reset_email
+from app.services.registry_service import is_production_env
 
 logger = logging.getLogger(__name__)
 
@@ -144,8 +145,7 @@ def _get_client_ip(request: Request) -> str:
 
 
 def _cookie_security_kwargs() -> Dict[str, Any]:
-    env_val = (os.getenv("ECHOTRACE_ENV") or os.getenv("ENVIRONMENT") or "development").strip().lower()
-    is_prod = env_val == "production"
+    is_prod = is_production_env()
 
     secure_raw = os.getenv("COOKIE_SECURE", "").strip().lower()
     if secure_raw in ("1", "true", "yes"):

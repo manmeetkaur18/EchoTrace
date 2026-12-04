@@ -50,7 +50,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
   const [volume, setVolume] = useState(1);
 
   const isVideo = recording?.media_type === 'video';
-  const streamUrl = recording ? getMediaStreamUrl(recording.recording_id) : null;
+  const streamUrl = recording ? getMediaStreamUrl(recording.recording_id, recording.stream_token) : null;
 
   const getKnownDuration = useCallback(() => {
     const mediaDuration = mediaRef.current?.duration;

@@ -1,5 +1,7 @@
 import logging
+import os
 import re
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -14,11 +16,39 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------
 # Configuration & Constants
 # ---------------------------------------------------------
-# Only allow these specific audio and video extensions
-ALLOWED_EXTENSIONS = {".mp3", ".wav", ".mp4", ".m4a"}
+VIDEO_UPLOAD_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+AUDIO_UPLOAD_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
+CORE_PIPELINE_EXTENSIONS = {".mp4", ".mp3", ".wav", ".m4a"}
 
-# Maximum allowed file size: 100 Megabytes (in bytes)
-MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024  # 100 MB
+# Allow common user-uploaded video and audio formats (non-core formats normalize safely via FFmpeg)
+ALLOWED_EXTENSIONS = VIDEO_UPLOAD_EXTENSIONS | AUDIO_UPLOAD_EXTENSIONS
+
+# Configurable upload limit (default 1024 MB = 1 GB to handle multi-hour HD recordings)
+DEFAULT_MAX_UPLOAD_SIZE_MB = 1024
+_INITIAL_MAX_FILE_SIZE_BYTES = DEFAULT_MAX_UPLOAD_SIZE_MB * 1024 * 1024
+MAX_FILE_SIZE_BYTES = _INITIAL_MAX_FILE_SIZE_BYTES
+
+
+def get_max_upload_size_mb() -> int:
+    """Resolve configured maximum local upload size in MB from MAX_UPLOAD_SIZE_MB env var."""
+    if MAX_FILE_SIZE_BYTES != _INITIAL_MAX_FILE_SIZE_BYTES:
+        return max(1, int(MAX_FILE_SIZE_BYTES // (1024 * 1024)))
+    raw = os.getenv("MAX_UPLOAD_SIZE_MB", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            logger.warning("Invalid MAX_UPLOAD_SIZE_MB=%r; using default %d MB.", raw, DEFAULT_MAX_UPLOAD_SIZE_MB)
+    return DEFAULT_MAX_UPLOAD_SIZE_MB
+
+
+def get_max_upload_size_bytes() -> int:
+    """Resolve configured maximum local upload size in bytes."""
+    if MAX_FILE_SIZE_BYTES != _INITIAL_MAX_FILE_SIZE_BYTES:
+        return int(MAX_FILE_SIZE_BYTES)
+    return get_max_upload_size_mb() * 1024 * 1024
 
 # Chunk size for streaming file writes (1 Megabyte at a time)
 CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MB
@@ -112,7 +142,7 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
 
     # 6. Unsupported / corrupted media format
     if "unsupported" in raw_lower or "signature is invalid" in raw_lower or "magic bytes" in raw_lower or "mismatched media" in raw_lower:
-        return "The media file format is unsupported or corrupted. Supported formats are MP4, MP3, WAV, M4A."
+        return "The media file format is unsupported or corrupted. Supported formats include MP4, MOV, MKV, WebM, AVI, M4V, MP3, WAV, M4A, OGG, FLAC, and AAC."
 
     # 7. Audio processing / segmentation / duration
     if "duration" in raw_lower and ("zero" in raw_lower or "negative" in raw_lower or "non-finite" in raw_lower or "invalid" in raw_lower):
@@ -695,11 +725,11 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
             - file_path: Absolute path to the saved file on the filesystem (internal use).
 
     Raises:
-        HTTPException (400): If the file has an unsupported extension or missing name.
-        HTTPException (413): If the file size exceeds the 100 MB limit.
+        HTTPException (400): If the file has an unsupported extension, empty payload, or missing name.
+        HTTPException (413): If the file size exceeds the configured limit.
         HTTPException (500): If an unexpected filesystem or I/O error occurs.
     """
-    original_filename = file.filename or ""
+    original_filename = Path(file.filename or "").name
 
     # 1. Validate file extension (case-insensitive)
     file_extension = Path(original_filename).suffix.lower()
@@ -710,8 +740,8 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
             detail=f"Unsupported file format '{file_extension}'. Allowed formats are: {allowed_list}",
         )
 
-    # 2. Determine general media type ("video" for .mp4, "audio" for .mp3, .wav, .m4a)
-    media_type = "video" if file_extension == ".mp4" else "audio"
+    # 2. Determine general media type ("video" for all video extensions, else "audio")
+    media_type = "video" if file_extension in VIDEO_UPLOAD_EXTENSIONS else "audio"
 
     # 3. Generate a secure, unique filename using uuid4
     unique_filename = f"{uuid.uuid4()}{file_extension}"
@@ -721,6 +751,8 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
     upload_dir.mkdir(parents=True, exist_ok=True)
     destination_path = upload_dir / unique_filename
 
+    max_bytes = get_max_upload_size_bytes()
+    max_mb = max(1, round(max_bytes / (1024 * 1024)))
     total_bytes_written = 0
 
     try:
@@ -728,7 +760,7 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
         # Python's 'with' statement guarantees buffer closure upon block exit or exception
         with open(destination_path, "wb") as buffer:
             while True:
-                # Read from upload stream in 1 MB chunks
+                # Read from upload stream in 1 MB chunks (never buffers whole file in RAM)
                 chunk = await file.read(CHUNK_SIZE_BYTES)
                 if not chunk:
                     # End of file reached
@@ -736,14 +768,20 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
 
                 total_bytes_written += len(chunk)
 
-                # Check if upload exceeded the 100 MB limit
-                if total_bytes_written > MAX_FILE_SIZE_BYTES:
+                # Enforce configurable upload size limit
+                if total_bytes_written > max_bytes:
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail="File size exceeds the 100 MB limit.",
+                        detail=f"File size exceeds the {max_mb} MB upload limit.",
                     )
 
                 buffer.write(chunk)
+
+        if total_bytes_written == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded file is empty (0 bytes).",
+            )
 
     except HTTPException:
         # If an HTTPException occurred (e.g. 413 limit exceeded), delete the partially written file
@@ -776,3 +814,76 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
         "media_type": media_type,
         "file_path": str(destination_path),
     }
+
+
+def normalize_uploaded_media(recording_id: str, file_path: Union[str, Path]) -> Path:
+    """
+    Normalize non-core uploaded formats (e.g., .mov, .mkv, .webm, .avi, .m4v, .ogg, .flac, .aac)
+    into browser-streamable core pipeline containers (.mp4 for video, .m4a for audio).
+    Core formats (.mp4, .mp3, .wav, .m4a) are returned unchanged immediately.
+    """
+    clean_id = validate_recording_id(recording_id)
+    src_path = Path(file_path).resolve()
+    ext = src_path.suffix.lower()
+
+    if ext in CORE_PIPELINE_EXTENSIONS or not src_path.is_file():
+        return src_path
+
+    is_video = ext in VIDEO_UPLOAD_EXTENSIONS
+    target_ext = ".mp4" if is_video else ".m4a"
+    target_path = src_path.parent / f"{clean_id}{target_ext}"
+    temp_path = src_path.parent / f".tmp_{clean_id}_{uuid.uuid4().hex[:8]}{target_ext}"
+
+    commands: List[List[str]]
+    if is_video:
+        # Fast container remux first; if codec/container isn't MP4-compatible (e.g. WebM VP8/VP9/AVI), transcode cleanly
+        commands = [
+            [
+                "ffmpeg", "-y", "-i", str(src_path),
+                "-map", "0:v:0", "-map", "0:a?",
+                "-c", "copy", "-movflags", "+faststart",
+                str(temp_path),
+            ],
+            [
+                "ffmpeg", "-y", "-i", str(src_path),
+                "-map", "0:v:0", "-map", "0:a?",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                str(temp_path),
+            ],
+        ]
+    else:
+        commands = [
+            [
+                "ffmpeg", "-y", "-i", str(src_path),
+                "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                str(temp_path),
+            ]
+        ]
+
+    last_err = ""
+    try:
+        for cmd in commands:
+            if temp_path.exists():
+                temp_path.unlink(missing_ok=True)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                shell=False,
+                timeout=1800,
+            )
+            if result.returncode == 0 and temp_path.is_file() and temp_path.stat().st_size > 0:
+                temp_path.replace(target_path)
+                if src_path != target_path and src_path.exists():
+                    src_path.unlink(missing_ok=True)
+                logger.info("Normalized uploaded media '%s' (%s -> %s).", clean_id, ext, target_ext)
+                return target_path
+            last_err = (result.stderr or result.stdout or f"exit code {result.returncode}")[-400:]
+
+        raise RuntimeError(f"FFmpeg media normalization failed for '{ext}': {last_err}")
+    except Exception:
+        if temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+        raise

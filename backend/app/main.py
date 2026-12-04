@@ -11,6 +11,8 @@ from app.api.media import router as media_router
 from app.routers.auth import router as auth_router
 from app.routers.public import router as public_router
 from app.routers.rag import router as rag_router
+from app.services.media_service import get_max_upload_size_mb
+from app.services.registry_service import is_production_env
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +28,6 @@ _DEV_DEFAULT_ORIGINS = [
     "http://127.0.0.1:5173",
 ]
 LOCAL_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:\d+)?$"
-
-
-def is_production_env() -> bool:
-    env_val = os.getenv("ECHOTRACE_ENV") or os.getenv("ENVIRONMENT") or "development"
-    return env_val.strip().lower() == "production"
 
 
 def _normalize_origin(raw: str) -> Optional[str]:
@@ -71,6 +68,9 @@ def get_allowed_origin_regex() -> Optional[str]:
     custom_regex = os.getenv("CORS_ALLOW_ORIGIN_REGEX", "").strip()
     if custom_regex:
         return custom_regex
+    allow_vercel_previews = os.getenv("CORS_ALLOW_VERCEL_PREVIEWS", "").strip().lower() in ("1", "true", "yes")
+    if allow_vercel_previews:
+        return r"^https://[a-z0-9-]+(?:\.vercel\.app)$"
     if not is_production_env():
         return LOCAL_ORIGIN_REGEX
     return None
@@ -121,6 +121,11 @@ def home():
 
 @app.get("/health")
 def health_check():
+    origins = get_allowed_cors_origins()
+    regex = get_allowed_origin_regex()
     return {
-        "status": "healthy"
+        "status": "healthy",
+        "environment": "production" if is_production_env() else "development",
+        "cors_configured": bool(origins or regex),
+        "max_upload_size_mb": get_max_upload_size_mb(),
     }

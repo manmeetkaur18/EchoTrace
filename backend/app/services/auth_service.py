@@ -171,6 +171,14 @@ def init_auth_tables(db_path: Optional[Union[str, Path]] = None) -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pwd_reset_hash ON password_reset_tokens (token_hash);"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
             conn.execute("COMMIT;")
         except Exception:
             if conn.in_transaction:
@@ -712,3 +720,89 @@ def revoke_other_sessions(
             if conn.in_transaction:
                 conn.execute("ROLLBACK;")
             raise
+
+
+STREAM_TOKEN_TTL_SECONDS = 4 * 60 * 60  # 4 hours
+_STREAM_SIGNING_SECRET_CACHE: Optional[str] = None
+
+
+def _get_stream_signing_secret(db_path: Optional[Union[str, Path]] = None) -> str:
+    """
+    Return a persistent server signing secret for scoped media stream tokens.
+    Stored in SQLite `app_settings` so playback links survive idle periods.
+    """
+    global _STREAM_SIGNING_SECRET_CACHE
+    if db_path is None and _STREAM_SIGNING_SECRET_CACHE:
+        return _STREAM_SIGNING_SECRET_CACHE
+
+    init_auth_tables(db_path)
+    key_name = "stream_signing_secret"
+    with get_db_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?;",
+            (key_name,),
+        ).fetchone()
+        if row is not None and row["value"]:
+            secret = str(row["value"])
+        else:
+            secret = secrets.token_urlsafe(32)
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?);",
+                    (key_name, secret),
+                )
+                saved_row = conn.execute(
+                    "SELECT value FROM app_settings WHERE key = ?;",
+                    (key_name,),
+                ).fetchone()
+                secret = str(saved_row["value"]) if saved_row is not None else secret
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+    if db_path is None:
+        _STREAM_SIGNING_SECRET_CACHE = secret
+    return secret
+
+
+def create_stream_token(
+    user_id: str,
+    recording_id: str,
+    ttl_seconds: int = STREAM_TOKEN_TTL_SECONDS,
+    db_path: Optional[Union[str, Path]] = None,
+) -> str:
+    """
+    Create a short-lived HMAC-signed token scoped strictly to streaming one recording.
+    Allows cross-origin <video>/<audio> elements to stream when 3rd-party cookies are blocked.
+    """
+    exp = int(time.time()) + max(60, int(ttl_seconds))
+    secret = _get_stream_signing_secret(db_path=db_path)
+    payload = f"{user_id}:{recording_id}:{exp}".encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def verify_stream_token(
+    token: str,
+    user_id: str,
+    recording_id: str,
+    db_path: Optional[Union[str, Path]] = None,
+) -> bool:
+    """Verify a recording-scoped stream token matches user_id, recording_id, and expiry."""
+    if not token or "." not in token or not user_id or not recording_id:
+        return False
+    exp_str, provided_sig = token.split(".", 1)
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+
+    secret = _get_stream_signing_secret(db_path=db_path)
+    payload = f"{user_id}:{recording_id}:{exp}".encode("utf-8")
+    expected_sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected_sig, provided_sig)

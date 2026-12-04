@@ -4,6 +4,8 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter
 
+from app.services.media_service import get_max_upload_size_mb
+
 router = APIRouter(prefix="/api/public", tags=["Public"])
 
 PUBLIC_PRODUCT_OVERVIEW: Dict[str, Any] = {
@@ -11,7 +13,7 @@ PUBLIC_PRODUCT_OVERVIEW: Dict[str, Any] = {
     "tagline": "Turn audio and video recordings into searchable transcripts and clear, verified answers.",
     "is_demo": True,
     "public_capabilities": {
-        "supported_formats": ["MP4", "WebM", "MP3", "WAV", "M4A", "FLAC", "OGG"],
+        "supported_formats": ["MP4", "MOV", "MKV", "WebM", "AVI", "M4V", "MP3", "WAV", "M4A", "OGG", "FLAC", "AAC"],
         "supported_sources": ["Direct Media Upload", "Video Links", "Podcast Feeds"],
         "pipeline_stages": 4,
         "retrieval_mode": "Timestamp-Aligned Q&A",
@@ -76,4 +78,10 @@ def get_public_overview() -> Dict[str, Any]:
     Returns static public product details and clearly labeled demo content.
     Never queries private recordings, users, or Q&A history tables.
     """
-    return PUBLIC_PRODUCT_OVERVIEW
+    return {
+        **PUBLIC_PRODUCT_OVERVIEW,
+        "public_capabilities": {
+            **PUBLIC_PRODUCT_OVERVIEW["public_capabilities"],
+            "max_upload_size_mb": get_max_upload_size_mb(),
+        },
+    }

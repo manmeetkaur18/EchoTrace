@@ -464,6 +464,7 @@ function AppContent() {
       <UploadDialog
         open={Boolean(user) && isUploadOpen}
         initialTab={uploadInitialTab}
+        maxUploadSizeMb={publicOverview?.public_capabilities?.max_upload_size_mb}
         onClose={() => setIsUploadOpen(false)}
         onUploadSuccess={handleUploadSuccess}
       />

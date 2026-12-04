@@ -499,6 +499,32 @@ class TestAuthAndUserIsolation(unittest.TestCase):
                 (registry_service.BACKEND_DIR / "data").resolve(),
             )
 
+    def test_render_environment_forces_production_cors_and_cookies(self):
+        """RENDER=true ensures production cookie security and disables localhost CORS even if ECHOTRACE_ENV was left unset/dev."""
+        import os
+        from app import main as app_main
+        from app.routers import auth as auth_router
+
+        with patch.dict(
+            os.environ,
+            {
+                "RENDER": "true",
+                "ECHOTRACE_ENV": "development",
+                "ENVIRONMENT": "development",
+                "FRONTEND_BASE_URL": "https://echotrace-live.vercel.app",
+                "CORS_ALLOWED_ORIGINS": "",
+                "CORS_ALLOW_ORIGIN_REGEX": "",
+                "CORS_ALLOW_VERCEL_PREVIEWS": "true",
+                "COOKIE_SECURE": "",
+                "COOKIE_SAMESITE": "",
+            },
+            clear=False,
+        ):
+            self.assertTrue(registry_service.is_production_env())
+            self.assertEqual(app_main.get_allowed_cors_origins(), ["https://echotrace-live.vercel.app"])
+            self.assertEqual(auth_router._cookie_security_kwargs(), {"secure": True, "samesite": "none"})
+            self.assertIsNotNone(app_main.get_allowed_origin_regex())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,10 +17,14 @@ import {
 import { uploadMediaFile, ingestMediaUrl, previewMediaUrl } from '../api';
 import { useToast } from '../contexts/ToastContext';
 
-// Exact formats supported by backend local upload endpoint
-const ALLOWED_EXTENSIONS = ['.mp4', '.mp3', '.wav', '.m4a'];
-const MAX_SIZE_MB = 100;
-const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
+const VIDEO_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'];
+const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac'];
+const ALLOWED_EXTENSIONS = [...VIDEO_EXTENSIONS, ...AUDIO_EXTENSIONS];
+const DEFAULT_MAX_SIZE_MB = (() => {
+  const envVal = Number(import.meta.env.VITE_MAX_UPLOAD_SIZE_MB);
+  return Number.isFinite(envVal) && envVal >= 1 ? Math.floor(envVal) : 1024;
+})();
+const MAX_URL_SIZE_MB = 100;
 
 function getFileExtension(filename) {
   if (!filename || typeof filename !== 'string') return '';
@@ -69,11 +73,24 @@ function formatDuration(seconds) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export default function UploadDialog({ open, initialTab = 'file', onClose, onUploadSuccess }) {
+export default function UploadDialog({
+  open,
+  initialTab = 'file',
+  maxUploadSizeMb = null,
+  onClose,
+  onUploadSuccess,
+}) {
+  const maxSizeMb =
+    typeof maxUploadSizeMb === 'number' && Number.isFinite(maxUploadSizeMb) && maxUploadSizeMb >= 1
+      ? Math.floor(maxUploadSizeMb)
+      : DEFAULT_MAX_SIZE_MB;
+  const maxSizeBytes = maxSizeMb * 1024 * 1024;
+
   const [tab, setTab] = useState(initialTab === 'url' ? 'url' : 'file');
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileError, setFileError] = useState('');
+  const [uploadProgress, setUploadProgress] = useState(null);
 
   // URL import state
   const [urlValue, setUrlValue] = useState('');
@@ -84,6 +101,7 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
   const [isUploading, setIsUploading] = useState(false);
 
   const fileInputRef = useRef(null);
+  const abortControllerRef = useRef(null);
   const { addToast } = useToast();
 
   useEffect(() => {
@@ -95,8 +113,10 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
   if (!open) return null;
 
   const reset = () => {
+    abortControllerRef.current = null;
     setSelectedFile(null);
     setFileError('');
+    setUploadProgress(null);
     setUrlValue('');
     setEpisodeValue('');
     setUrlError('');
@@ -117,11 +137,11 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
     const ext = getFileExtension(file.name);
 
     if (!ext || !ALLOWED_EXTENSIONS.includes(ext)) {
-      return `Unsupported format '${ext || 'unknown'}'. EchoTrace supports MP4 video, and MP3, WAV, M4A audio.`;
+      return `Unsupported format '${ext || 'unknown'}'. Supported formats: MP4, MOV, MKV, WebM, AVI, M4V video, and MP3, WAV, M4A, OGG, FLAC, AAC audio.`;
     }
-    if (file.size > MAX_SIZE_BYTES) {
+    if (file.size > maxSizeBytes) {
       const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-      return `File size (${sizeMb} MB) exceeds the ${MAX_SIZE_MB} MB limit.`;
+      return `File size (${sizeMb} MB) exceeds the ${maxSizeMb} MB upload limit.`;
     }
     if (file.size === 0) {
       return 'The selected file is empty (0 bytes).';
@@ -137,31 +157,51 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
       return;
     }
     setFileError('');
+    setUploadProgress(null);
     setSelectedFile(file);
   };
 
   const onDrop = (e) => {
     e.preventDefault();
     setIsDragging(false);
+    if (isUploading) return;
     const file = e.dataTransfer.files?.[0];
     if (file) selectFile(file);
   };
 
+  const handleCancelUpload = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+  };
+
   const handleFileSubmit = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile || isUploading) return;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setIsUploading(true);
     setFileError('');
+    setUploadProgress({ loaded: 0, total: selectedFile.size, percent: 0 });
     try {
-      const result = await uploadMediaFile(selectedFile);
+      const result = await uploadMediaFile(selectedFile, {
+        signal: controller.signal,
+        onProgress: (prog) => setUploadProgress(prog),
+      });
       addToast(`Upload started: ${selectedFile.name}`, 'success');
       reset();
       onClose();
       onUploadSuccess(result.recording_id);
     } catch (err) {
+      if (err?.isAborted) {
+        setUploadProgress(null);
+        setFileError('Upload cancelled.');
+        return;
+      }
       const msg = err.message || 'Upload failed';
       setFileError(msg);
       addToast(msg, 'error');
     } finally {
+      abortControllerRef.current = null;
       setIsUploading(false);
     }
   };
@@ -227,7 +267,10 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
   };
 
   const quickHint = urlValue.trim() ? guessQuickHint(urlValue) : null;
-  const isVideoFile = selectedFile && (getFileExtension(selectedFile.name) === '.mp4' || selectedFile.type?.startsWith('video'));
+  const isVideoFile =
+    selectedFile &&
+    (VIDEO_EXTENSIONS.includes(getFileExtension(selectedFile.name)) ||
+      selectedFile.type?.startsWith('video'));
   const previewBlocked = previewData && !previewData.supported;
 
   return (
@@ -303,18 +346,70 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
                       Drop file here or click to browse
                     </p>
                     <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-                      Supports MP4 video, and MP3, WAV, M4A audio — up to {MAX_SIZE_MB} MB
+                      Supports MP4, MOV, MKV, WebM, AVI, M4V video, and MP3, WAV, M4A, OGG, FLAC, AAC audio — up to {maxSizeMb} MB
                     </p>
                   </>
                 )}
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".mp4,.mp3,.wav,.m4a,video/mp4,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a"
+                  accept="video/*,audio/*,.mp4,.mov,.mkv,.webm,.avi,.m4v,.mp3,.wav,.m4a,.ogg,.flac,.aac"
                   style={{ display: 'none' }}
-                  onChange={e => { if (e.target.files?.[0]) selectFile(e.target.files[0]); }}
+                  disabled={isUploading}
+                  onChange={e => {
+                    const chosen = e.target.files?.[0];
+                    if (chosen) selectFile(chosen);
+                    e.target.value = '';
+                  }}
                 />
               </div>
+
+              {isUploading && uploadProgress && (
+                <div
+                  role="progressbar"
+                  aria-valuenow={uploadProgress.percent}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 'var(--space-2)',
+                    padding: 'var(--space-3)',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-bg-elevated)',
+                    border: '1px solid var(--color-border-subtle)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
+                    <span>
+                      {uploadProgress.percent >= 100
+                        ? 'Upload complete — starting audio extraction & transcription…'
+                        : 'Uploading video/audio to EchoTrace…'}
+                    </span>
+                    <span style={{ fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
+                      {(uploadProgress.loaded / (1024 * 1024)).toFixed(1)} / {(uploadProgress.total / (1024 * 1024)).toFixed(1)} MB ({uploadProgress.percent}%)
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      width: '100%',
+                      height: 6,
+                      borderRadius: 999,
+                      background: 'var(--color-border-subtle)',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${uploadProgress.percent}%`,
+                        height: '100%',
+                        background: 'var(--color-accent)',
+                        transition: 'width 150ms ease',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {fileError && (
                 <div className="alert alert-danger animate-fade-up">
@@ -327,11 +422,17 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
 
               {selectedFile && (
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)' }}>
-                  <button className="btn btn-secondary" onClick={() => { setSelectedFile(null); setFileError(''); }} disabled={isUploading}>
-                    Clear
-                  </button>
+                  {isUploading ? (
+                    <button className="btn btn-secondary" onClick={handleCancelUpload}>
+                      Cancel Upload
+                    </button>
+                  ) : (
+                    <button className="btn btn-secondary" onClick={() => { setSelectedFile(null); setFileError(''); setUploadProgress(null); }}>
+                      Clear
+                    </button>
+                  )}
                   <button className="btn btn-primary" onClick={handleFileSubmit} disabled={isUploading}>
-                    {isUploading ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Uploading…</> : <><Upload size={14} /> Upload</>}
+                    {isUploading ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> {uploadProgress?.percent >= 100 ? 'Processing…' : `Uploading (${uploadProgress?.percent ?? 0}%)…`}</> : <><Upload size={14} /> Upload</>}
                   </button>
                 </div>
               )}
@@ -504,7 +605,7 @@ export default function UploadDialog({ open, initialTab = 'file', onClose, onUpl
                 <Info size={14} color="var(--color-text-muted)" style={{ flexShrink: 0, marginTop: 2 }} />
                 <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
                   <p style={{ fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)', marginBottom: 2 }}>
-                    Supported URL Sources (up to {MAX_SIZE_MB} MB / 2 hrs)
+                    Supported URL Sources (up to {MAX_URL_SIZE_MB} MB / 2 hrs)
                   </p>
                   <p>
                     Publicly accessible video links (YouTube, Vimeo, and compatible sites where downloading is permitted), direct MP4/WebM/MP3/WAV/M4A/OGG/FLAC URLs, public HLS/DASH streams, and Podcast RSS feeds. Private, login-gated, paywalled, DRM-protected, and live streams are not supported.

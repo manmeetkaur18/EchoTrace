@@ -539,6 +539,194 @@ class TestMediaAPI(unittest.TestCase):
         self.assertIsNotNone(keep_meta)
         self.assertEqual(keep_meta["original_filename"], "keep_me.mp4")
 
+    # -----------------------------------------------------------------------
+    # 9. Configurable Upload Limit, Multi-Format Normalization & Stream Tokens
+    # -----------------------------------------------------------------------
+    def test_upload_supports_additional_video_formats_and_normalizes(self):
+        """Uploads of .mov/.mkv/.webm save with media_type='video', bind owner, and normalize to .mp4."""
+        import os
+        import subprocess
+
+        with patch("app.api.media.ingest_recording") as mock_ingest:
+            mock_ingest.return_value = {
+                "status": "success",
+                "recording_id": "norm-test",
+                "duration_seconds": 2.0,
+                "chunk_count": 1,
+            }
+
+            mov_path = self.tmp_path / "clip.mov"
+            ffmpeg_res = subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x120:r=5:d=2",
+                    "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                    "-t", "2",
+                    "-c:v", "libx264", "-c:a", "aac",
+                    "-f", "mov", str(mov_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ffmpeg_res.returncode, 0, msg=ffmpeg_res.stderr)
+            mov_bytes = mov_path.read_bytes()
+
+            with (
+                patch("app.services.media_service.UPLOAD_DIR", self.tmp_path / "uploads"),
+                patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+                patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                response = self.client.post(
+                    "/media/upload?async_process=false",
+                    files={"file": ("sample_screen.mov", io.BytesIO(mov_bytes), "video/quicktime")},
+                )
+
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED, msg=response.text)
+            payload = response.json()
+            self.assertEqual(payload["media_type"], "video")
+            self.assertTrue(payload.get("stream_token"))
+
+            rec_id = payload["recording_id"]
+            meta = media_service.get_recording_meta(rec_id, db_path=self.db_path)
+            self.assertEqual(meta["owner_user_id"], self.test_user["id"])
+            self.assertEqual(meta["status"], "ready")
+            self.assertEqual(meta["saved_filename"], f"{rec_id}.mp4")
+            self.assertTrue((self.tmp_path / "uploads" / f"{rec_id}.mp4").is_file())
+            self.assertFalse((self.tmp_path / "uploads" / f"{rec_id}.mov").exists())
+
+        # Invalid extension still returns 400
+        bad_resp = self.client.post(
+            "/media/upload?async_process=false",
+            files={"file": ("notes.txt", io.BytesIO(b"hello"), "text/plain")},
+        )
+        self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_upload_configurable_size_limit_and_413_cleanup(self):
+        """Upload size limit respects MAX_UPLOAD_SIZE_MB and cleans partial file on 413."""
+        import os
+
+        with patch.dict(os.environ, {"MAX_UPLOAD_SIZE_MB": "512"}, clear=False):
+            self.assertEqual(media_service.get_max_upload_size_mb(), 512)
+            self.assertEqual(media_service.get_max_upload_size_bytes(), 512 * 1024 * 1024)
+
+        upload_dir = self.tmp_path / "uploads_limit"
+        with (
+            patch("app.services.media_service.UPLOAD_DIR", upload_dir),
+            patch("app.services.media_service.MAX_FILE_SIZE_BYTES", 1024),  # 1 KB limit for test
+        ):
+            too_big = b"\x00" * 2048
+            resp = self.client.post(
+                "/media/upload?async_process=false",
+                files={"file": ("too_big.mp4", io.BytesIO(too_big), "video/mp4")},
+            )
+            self.assertEqual(resp.status_code, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+            self.assertEqual(list(upload_dir.glob("*")), [])
+
+    def test_long_duration_local_video_audio_extraction_and_segmentation(self):
+        """A 37-minute synthetic video extracts audio and segments cleanly without duration caps."""
+        import subprocess
+        from app.services import audio_service, pipeline_service
+
+        long_mp4 = self.tmp_path / "long_37min.mp4"
+        ffmpeg_res = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=2220",
+                "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono",
+                "-t", "2220",
+                "-c:v", "libx264", "-tune", "stillimage", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "16k",
+                str(long_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(ffmpeg_res.returncode, 0, msg=ffmpeg_res.stderr)
+
+        duration = audio_service.get_media_duration(long_mp4)
+        self.assertGreaterEqual(duration, 2219.0)
+
+        with (
+            patch("app.services.audio_service.PROCESSED_DIR", self.tmp_path / "processed"),
+            patch("app.services.pipeline_service.chunk_transcript", return_value=[{"chunk_index": 0, "start": 0.0, "end": 5.0, "text": "Long test", "segment_count": 1}]),
+            patch("app.services.pipeline_service.embed_document", return_value=[0.1, 0.2, 0.3]),
+            patch("app.services.pipeline_service.store_transcript_chunks", return_value={"recording_id": "rec-long-37m", "stored_count": 1, "ids": ["rec-long-37m_0"]}),
+            patch("app.services.pipeline_service.transcribe_segmented_audio", return_value={"text": "Long test", "segments": [{"id": 0, "start": 0.0, "end": 5.0, "text": "Long test"}], "language": "en"}) as mock_seg_transcribe,
+        ):
+            outcome = pipeline_service.ingest_recording("rec-long-37m", long_mp4)
+
+        self.assertGreaterEqual(outcome["duration_seconds"], 2219.0)
+        # 2220s @ 16kHz mono PCM WAV (~71 MB > 25 MB limit) must trigger 4 segments
+        self.assertTrue(mock_seg_transcribe.called)
+        seg_paths = mock_seg_transcribe.call_args[0][0]
+        self.assertEqual(len(seg_paths), 4)
+
+    def test_stream_token_authorizes_media_stream_without_cookies(self):
+        """Scoped stream_token allows <video>/<audio> streaming when third-party cookies are absent."""
+        from app.services import auth_service
+
+        media_file = self.tmp_path / "rec-stream-tok.mp4"
+        media_bytes = b"\x00\x00\x00\x18ftypmp42EchoTraceVideoStream"
+        media_file.write_bytes(media_bytes)
+
+        media_service.upsert_recording_meta(
+            recording_id="rec-stream-tok",
+            original_filename="clip.mp4",
+            saved_filename="rec-stream-tok.mp4",
+            media_type="video",
+            file_size=len(media_bytes),
+            status="ready",
+            owner_user_id=self.test_user["id"],
+            db_path=self.db_path,
+        )
+
+        # Clear dependency override so real token/cookie auth runs against test DB
+        saved_override = app.dependency_overrides.pop(get_current_user, None)
+        try:
+            with (
+                patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+                patch("app.services.auth_service._STREAM_SIGNING_SECRET_CACHE", None),
+                patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+                patch("app.api.media.get_media_file_path", return_value=media_file),
+            ):
+                token = auth_service.create_stream_token(
+                    self.test_user["id"],
+                    "rec-stream-tok",
+                )
+
+                unauth = self.client.get("/media/stream/rec-stream-tok")
+                self.assertEqual(unauth.status_code, status.HTTP_401_UNAUTHORIZED)
+
+                bad_tok = self.client.get("/media/stream/rec-stream-tok?st=invalid.sig")
+                self.assertEqual(bad_tok.status_code, status.HTTP_401_UNAUTHORIZED)
+
+                ok = self.client.get(f"/media/stream/rec-stream-tok?st={token}")
+                self.assertEqual(ok.status_code, status.HTTP_200_OK)
+                self.assertEqual(ok.content, media_bytes)
+        finally:
+            if saved_override is not None:
+                app.dependency_overrides[get_current_user] = saved_override
+
+    def test_health_and_public_overview_report_upload_capabilities(self):
+        """/health and /api/public/overview expose safe configuration status without secrets."""
+        health = self.client.get("/health")
+        self.assertEqual(health.status_code, status.HTTP_200_OK)
+        h_data = health.json()
+        self.assertEqual(h_data["status"], "healthy")
+        self.assertIn("environment", h_data)
+        self.assertIn("cors_configured", h_data)
+        self.assertGreaterEqual(h_data["max_upload_size_mb"], 1)
+
+        overview = self.client.get("/api/public/overview")
+        self.assertEqual(overview.status_code, status.HTTP_200_OK)
+        caps = overview.json()["public_capabilities"]
+        self.assertIn("MOV", caps["supported_formats"])
+        self.assertGreaterEqual(caps["max_upload_size_mb"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

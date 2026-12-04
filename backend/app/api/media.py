@@ -1,12 +1,13 @@
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.dependencies.auth import get_current_user, require_owned_recording
+from app.dependencies.auth import get_current_user, get_optional_current_user, require_owned_recording
+from app.services.auth_service import create_stream_token, verify_stream_token
 
 from app.services.media_service import (
     ALLOWED_EXTENSIONS,
@@ -16,6 +17,7 @@ from app.services.media_service import (
     get_recording_meta,
     get_recording_transcript_chunks,
     list_recordings_meta,
+    normalize_uploaded_media,
     sanitize_error_message,
     save_uploaded_media,
     upsert_recording_meta,
@@ -32,9 +34,17 @@ router = APIRouter(prefix="/media", tags=["Media"])
 
 MIME_TYPES = {
     ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".avi": "video/x-msvideo",
+    ".m4v": "video/x-m4v",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
     ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
 }
 
 
@@ -50,6 +60,7 @@ class MediaUploadResponse(BaseModel):
     file_size: int
     media_type: str
     status: Optional[str] = "processing"
+    stream_token: Optional[str] = None
 
 
 class RecordingStatusResponse(BaseModel):
@@ -68,6 +79,7 @@ class RecordingStatusResponse(BaseModel):
     platform: Optional[str] = None
     created_at: Optional[float] = None
     updated_at: Optional[float] = None
+    stream_token: Optional[str] = None
 
 
 class TranscriptChunkItem(BaseModel):
@@ -128,11 +140,22 @@ def _make_stage_updater(recording_id: str):
 def run_ingestion_background(recording_id: str, file_path: Union[str, Path]) -> None:
     """
     Executes the ingestion pipeline in a background thread without blocking the FastAPI event loop.
-    Updates the recording metadata with the outcome.
+    Normalizes non-core uploaded formats to streamable .mp4/.m4a first, then updates recording metadata.
     """
     path_obj = Path(file_path).resolve()
     try:
         logger.info("Executing background ingestion for recording '%s'...", recording_id)
+        if path_obj.suffix.lower() not in {".mp4", ".mp3", ".wav", ".m4a"} and path_obj.is_file():
+            upsert_recording_meta(recording_id=recording_id, processing_stage="normalizing_media")
+            normalized_path = normalize_uploaded_media(recording_id, path_obj)
+            if normalized_path != path_obj and normalized_path.is_file():
+                upsert_recording_meta(
+                    recording_id=recording_id,
+                    saved_filename=normalized_path.name,
+                    file_size=normalized_path.stat().st_size,
+                )
+            path_obj = normalized_path
+
         outcome = ingest_recording(
             recording_id=recording_id,
             media_path=path_obj,
@@ -264,6 +287,7 @@ async def upload_media(
         file_size=saved_media["file_size"],
         media_type=saved_media["media_type"],
         status=current_status,
+        stream_token=create_stream_token(current_user["id"], recording_id),
     )
 
 
@@ -491,7 +515,13 @@ async def list_recordings(
     Returns recordings owned by the authenticated user.
     """
     records = list_recordings_meta(owner_user_id=current_user["id"])
-    return [RecordingStatusResponse(**r) for r in records]
+    return [
+        RecordingStatusResponse(
+            **r,
+            stream_token=create_stream_token(current_user["id"], r["recording_id"]),
+        )
+        for r in records
+    ]
 
 
 @router.get(
@@ -512,7 +542,10 @@ async def get_status(
     Returns the processing status, duration, chunk count, and any error message for an owned recording.
     """
     meta = require_owned_recording(recording_id, current_user["id"])
-    return RecordingStatusResponse(**meta)
+    return RecordingStatusResponse(
+        **meta,
+        stream_token=create_stream_token(current_user["id"], meta["recording_id"]),
+    )
 
 
 @router.get(
@@ -549,13 +582,45 @@ async def get_transcript(
 )
 async def stream_media(
     recording_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    request: Request,
+    st: Optional[str] = Query(default=None, description="Optional scoped stream token for cross-origin media elements"),
 ) -> FileResponse:
     """
-    Serves the original audio or video file for an owned recording supporting HTTP Range requests.
+    Serves the audio or video file for an owned recording supporting HTTP Range requests.
+    Supports standard Bearer/Cookie auth as well as scoped stream tokens for cross-origin playback.
     """
-    meta = require_owned_recording(recording_id, current_user["id"])
-    clean_id = meta["recording_id"]
+    current_user = get_optional_current_user(request)
+    if current_user is None and get_current_user in request.app.dependency_overrides:
+        current_user = request.app.dependency_overrides[get_current_user]()
+
+    if current_user is not None:
+        meta = require_owned_recording(recording_id, current_user["id"])
+        clean_id = meta["recording_id"]
+    elif st:
+        try:
+            clean_id = validate_recording_id(recording_id)
+        except ValueError as val_err:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+        meta = get_recording_meta(clean_id)
+        if meta is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Recording '{clean_id}' not found.",
+            )
+        owner_id = meta.get("owner_user_id")
+        if not owner_id or not verify_stream_token(st, owner_id, clean_id):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required. Sign in to continue.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required. Sign in to continue.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     file_path = get_media_file_path(clean_id)
 
     if not file_path or not file_path.is_file():

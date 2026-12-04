@@ -30,13 +30,7 @@ _PLACEHOLDER_DOMAINS = ("echotrace.example.com", "example.com")
 _RESEND_DEFAULT_DEV_SENDER = "EchoTrace <onboarding@resend.dev>"
 
 
-def is_production_env() -> bool:
-    env_val = (
-        os.getenv("ECHOTRACE_ENV")
-        or os.getenv("ENVIRONMENT")
-        or "development"
-    )
-    return env_val.strip().lower() == "production"
+from app.services.registry_service import is_production_env
 
 
 def get_frontend_base_url() -> str:

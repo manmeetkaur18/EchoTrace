@@ -39,6 +39,21 @@ def resolve_data_dir() -> Path:
     return (BACKEND_DIR / "data").resolve()
 
 
+def is_production_env() -> bool:
+    """
+    Determine whether the backend is running in production mode.
+    Treats Render deployments (`RENDER=true` or `RENDER_EXTERNAL_URL`) and
+    explicit `ECHOTRACE_ENV` / `ENVIRONMENT` values of `production`/`prod` as production.
+    """
+    if (
+        os.getenv("RENDER", "").strip().lower() == "true"
+        or bool(os.getenv("RENDER_EXTERNAL_URL", "").strip())
+    ):
+        return True
+    env_val = (os.getenv("ECHOTRACE_ENV") or os.getenv("ENVIRONMENT") or "").strip().lower()
+    return env_val in ("production", "prod")
+
+
 DEFAULT_REGISTRY_DB_DIR = resolve_data_dir()
 DEFAULT_REGISTRY_DB_PATH = DEFAULT_REGISTRY_DB_DIR / "registry.sqlite3"
 _INITIAL_REGISTRY_DB_PATH = DEFAULT_REGISTRY_DB_PATH

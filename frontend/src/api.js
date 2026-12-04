@@ -5,21 +5,44 @@
 
 const AUTH_TOKEN_STORAGE_KEY = 'echotrace_auth_token';
 
-function getApiBaseUrl() {
-  const rawEnv = (import.meta.env.VITE_API_BASE_URL || '').trim();
+export function resolveApiBaseUrl(
+  rawEnvValue = '',
+  isDev = typeof import.meta !== 'undefined' && import.meta.env ? Boolean(import.meta.env.DEV) : false,
+  loc = typeof window !== 'undefined' ? window.location : null
+) {
+  const rawEnv = (rawEnvValue || '').trim();
   if (rawEnv) {
     const withProtocol = /^https?:\/\//i.test(rawEnv) ? rawEnv : `https://${rawEnv}`;
     return withProtocol.replace(/\/+$/, '');
   }
-  if (typeof window !== 'undefined' && window.location) {
-    const port = window.location.port;
-    if (port === '5174' || port === '5173' || !port) {
-      return '';
+
+  if (isDev) {
+    if (loc) {
+      const port = loc.port;
+      if (port === '5174' || port === '5173' || !port) {
+        return '';
+      }
+      return `http://${loc.hostname}:8000`;
     }
-    const host = window.location.hostname;
-    return `http://${host}:8000`;
+    return '';
   }
-  return 'http://localhost:8000';
+
+  // Production build without configured VITE_API_BASE_URL / VITE_API_URL
+  if (loc && typeof console !== 'undefined') {
+    console.error(
+      'EchoTrace configuration warning: VITE_API_BASE_URL (or VITE_API_URL) is not set for this production build.'
+    );
+  }
+  return '';
+}
+
+function getApiBaseUrl() {
+  const rawEnv =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || '')
+      : '';
+  const isDev = typeof import.meta !== 'undefined' && import.meta.env ? Boolean(import.meta.env.DEV) : false;
+  return resolveApiBaseUrl(rawEnv, isDev, typeof window !== 'undefined' ? window.location : null);
 }
 
 const API_BASE_URL = getApiBaseUrl();
@@ -59,7 +82,7 @@ export async function authFetch(url, options = {}) {
   } catch (netErr) {
     console.error('Network or CORS request failed for', url, netErr);
     const err = new Error(
-      'Unable to reach the EchoTrace service right now. If the server just woke up, wait 20–30 seconds and try again.'
+      'Unable to reach the EchoTrace service. Please verify the backend is running, allowed for this site (CORS), and awake if hosted on Render.'
     );
     err.isNetworkError = true;
     err.cause = netErr;
@@ -280,28 +303,108 @@ export async function resetPasswordWithToken(token, newPassword) {
 }
 
 /**
- * Uploads an audio or video file to trigger the ingestion pipeline.
+ * Uploads an audio or video file via streaming multipart XHR with real progress updates.
+ * Never buffers the entire file payload manually in JS memory beyond browser FormData streaming.
  */
-export async function uploadMediaFile(file) {
-  const formData = new FormData();
-  formData.append('file', file);
+export function uploadMediaFile(file, { onProgress, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const formData = new FormData();
+    formData.append('file', file);
 
-  let res;
-  try {
-    res = await authFetch(`${API_BASE_URL}/media/upload?async_process=true`, {
-      method: 'POST',
-      body: formData,
-    });
-  } catch (netErr) {
-    console.error('Upload fetch failed:', netErr);
-    throw new Error('Connection failed while uploading media. Please ensure the backend is running and the file is under 100 MB.');
-  }
+    const url = `${API_BASE_URL}/media/upload?async_process=true`;
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    xhr.timeout = 0; // Allow large multi-hundred-MB local uploads to complete
 
-  if (!res.ok) {
-    throw await parseApiError(res, 'Failed to upload media');
-  }
+    const token = getStoredAuthToken();
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
 
-  return await res.json();
+    const cleanupAbort = () => {
+      if (signal) {
+        signal.removeEventListener('abort', handleAbort);
+      }
+    };
+
+    const handleAbort = () => {
+      xhr.abort();
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        const abortErr = new Error('Upload cancelled.');
+        abortErr.isAborted = true;
+        reject(abortErr);
+        return;
+      }
+      signal.addEventListener('abort', handleAbort);
+    }
+
+    xhr.upload.onprogress = (event) => {
+      if (!onProgress) return;
+      if (event.lengthComputable && event.total > 0) {
+        const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+        onProgress({ loaded: event.loaded, total: event.total, percent });
+      }
+    };
+
+    xhr.onload = () => {
+      cleanupAbort();
+      let payload = null;
+      try {
+        payload = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch (_) {}
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+        resolve(payload || {});
+        return;
+      }
+
+      let message = 'Failed to upload media.';
+      if (payload?.detail) {
+        message = typeof payload.detail === 'string' ? payload.detail : JSON.stringify(payload.detail);
+      } else if (xhr.status === 413) {
+        message = 'File size exceeds the server maximum upload limit.';
+      } else if (xhr.status === 401) {
+        setStoredAuthToken('');
+        message = 'Your session expired. Please sign in again and retry the upload.';
+      } else if (xhr.status >= 500) {
+        message = `Upload failed on server (HTTP ${xhr.status}). Please check backend logs.`;
+      }
+
+      const err = new Error(message);
+      err.status = xhr.status;
+      reject(err);
+    };
+
+    xhr.onerror = () => {
+      cleanupAbort();
+      console.error('Upload XHR network/CORS error for', url);
+      const err = new Error(
+        'Connection lost while uploading media. Ensure the backend server is reachable and check file format/size.'
+      );
+      err.isNetworkError = true;
+      reject(err);
+    };
+
+    xhr.onabort = () => {
+      cleanupAbort();
+      const err = new Error('Upload cancelled.');
+      err.isAborted = true;
+      reject(err);
+    };
+
+    xhr.ontimeout = () => {
+      cleanupAbort();
+      const err = new Error('Upload timed out before completing.');
+      reject(err);
+    };
+
+    xhr.send(formData);
+  });
 }
 
 /**
@@ -421,9 +524,14 @@ export async function deleteRecording(recordingId) {
 
 /**
  * Returns the direct media streaming URL for audio/video playback with HTTP Range support.
+ * Includes scoped stream token when available so cross-origin <video>/<audio> works without 3rd-party cookies.
  */
-export function getMediaStreamUrl(recordingId) {
-  return `${API_BASE_URL}/media/stream/${encodeURIComponent(recordingId)}`;
+export function getMediaStreamUrl(recordingId, streamToken = null) {
+  const base = `${API_BASE_URL}/media/stream/${encodeURIComponent(recordingId)}`;
+  if (streamToken) {
+    return `${base}?st=${encodeURIComponent(streamToken)}`;
+  }
+  return base;
 }
 
 /**
