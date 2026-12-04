@@ -1,3 +1,4 @@
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -76,11 +77,21 @@ def get_allowed_origin_regex() -> Optional[str]:
     return None
 
 
-app = FastAPI(
-    title="EchoTrace",
-    description="AI-powered multimedia search and evidence retrieval platform",
-    version="1.0.0"
-)
+_fastapi_kwargs = {
+    "title": "EchoTrace",
+    "description": "AI-powered multimedia search and evidence retrieval platform",
+    "version": "1.0.0",
+}
+if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+    _fastapi_kwargs["telemetry"] = {
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+        "auto_configure": False,
+    }
+
+app = FastAPI(**_fastapi_kwargs)
 
 # ---------------------------------------------------------
 # CORS Configuration (Explicit Origins, Never Wildcard '*')

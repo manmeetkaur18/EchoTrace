@@ -727,6 +727,25 @@ class TestMediaAPI(unittest.TestCase):
         self.assertIn("MOV", caps["supported_formats"])
         self.assertGreaterEqual(caps["max_upload_size_mb"], 1)
 
+    def test_health_unaffected_by_legacy_opentelemetry_logger_provider(self):
+        """Disabling FastAPI native telemetry prevents 500 crashes when opentelemetry._logs uses legacy 1-arg get_logger."""
+        import opentelemetry._logs as otel_logs
+
+        class DummyLoggerProvider:
+            pass
+
+        def legacy_one_arg_get_logger(name):
+            return name
+
+        with (
+            patch.object(otel_logs, "get_logger_provider", return_value=DummyLoggerProvider()),
+            patch.object(otel_logs, "get_logger", side_effect=legacy_one_arg_get_logger),
+        ):
+            resp = self.client.get("/health")
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.json()["status"], "healthy")
+
 
 if __name__ == "__main__":
     unittest.main()
