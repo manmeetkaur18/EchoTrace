@@ -71,8 +71,8 @@ Instead of manually watching lengthy videos to find specific information, EchoTr
 | Video Processing | FFmpeg, yt-dlp |
 | Transcription | Speech-to-text processing |
 | Search | Embeddings and vector-based retrieval |
-| Vector Storage | ChromaDB (if enabled in the deployed implementation) |
-| Database | SQLite (if used by the current backend) |
+| Vector Storage | ChromaDB |
+| Database | SQLite |
 | Deployment | Vercel, Render |
 | Version Control | Git, GitHub |
 
@@ -168,7 +168,7 @@ Install the following before running the project:
 - Node.js and npm
 - Python 3.10+
 - Git
-- FFmpeg, if required by the video-processing pipeline
+- FFmpeg
 
 ### 1. Clone the Repository
 
