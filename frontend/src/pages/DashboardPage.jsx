@@ -86,15 +86,7 @@ export default function DashboardPage({
               <span className="badge badge-ready" style={{ fontSize: '11px', marginBottom: 'var(--space-3)' }}>
                 <Sparkles size={11} /> Searchable Audio &amp; Video
               </span>
-              <h2
-                style={{
-                  fontSize: 'var(--text-3xl)',
-                  fontWeight: 'var(--weight-bold)',
-                  color: 'var(--color-text-primary)',
-                  letterSpacing: '-0.02em',
-                  marginBottom: 'var(--space-2)',
-                }}
-              >
+              <h2 className="hero-title" style={{ marginBottom: 'var(--space-2)' }}>
                 Turn recordings into searchable transcripts and clear answers
               </h2>
               <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
@@ -215,7 +207,7 @@ export default function DashboardPage({
         </section>
 
         {/* User Value Highlights */}
-        <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 'var(--space-4)' }}>
+        <section className="grid-auto-220">
           {(features.length > 0 ? features : valuePillars).map((item, idx) => (
             <div key={item.id || idx} className="card" style={{ padding: 'var(--space-4)', display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
               <h3 style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-semibold)', color: 'var(--color-text-primary)' }}>
@@ -245,7 +237,7 @@ export default function DashboardPage({
               </span>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 'var(--space-4)' }}>
+            <div className="grid-auto-260">
               <div style={{ background: 'var(--color-bg-elevated)', border: '1px solid var(--color-border-subtle)', borderRadius: 'var(--radius-lg)', padding: 'var(--space-4)', display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
                 <p style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-semibold)', color: 'var(--color-text-muted)', textTransform: 'uppercase' }}>
                   Clickable Transcript
@@ -294,6 +286,11 @@ export default function DashboardPage({
     );
   }
 
+  const maxUploadMb = publicOverview?.public_capabilities?.max_upload_size_mb || 1024;
+  const maxUploadLabel = maxUploadMb >= 1024 ? `${(maxUploadMb / 1024).toFixed(maxUploadMb % 1024 === 0 ? 0 : 1)} GB` : `${maxUploadMb} MB`;
+  const maxDurSec = publicOverview?.public_capabilities?.max_duration_seconds || 10800;
+  const maxDurLabel = maxDurSec % 3600 === 0 ? `${maxDurSec / 3600} hours` : `${Math.round(maxDurSec / 60)} mins`;
+
   // Authenticated User Dashboard
   const totalCount = recordings.length;
   const readyRecordings = recordings.filter((r) => r.status === 'ready');
@@ -339,7 +336,7 @@ export default function DashboardPage({
             <span className="badge badge-ready" style={{ fontSize: '11px', marginBottom: 'var(--space-2)' }}>
               <Shield size={11} /> Your Private Workspace
             </span>
-            <h2 style={{ fontSize: 'var(--text-3xl)', fontWeight: 'var(--weight-bold)', color: 'var(--color-text-primary)', letterSpacing: '-0.02em', marginBottom: 'var(--space-2)' }}>
+            <h2 className="hero-title" style={{ marginBottom: 'var(--space-2)' }}>
               Welcome back, {user.name}
             </h2>
             <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
@@ -381,7 +378,7 @@ export default function DashboardPage({
                   Upload a file
                 </p>
                 <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
-                  Choose an audio or video file from your device (up to 100 MB).
+                  Choose an audio or video file from your device (up to {maxUploadLabel} / {maxDurLabel}).
                 </p>
               </div>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-semibold)', color: 'var(--color-accent-fg)', marginTop: 'auto' }}>
@@ -514,15 +511,12 @@ export default function DashboardPage({
 
         {showHowItWorks && (
           <div
-            className="animate-fade-up"
+            className="animate-fade-up grid-auto-220"
             style={{
               background: 'var(--color-bg-elevated)',
               border: '1px solid var(--color-border-subtle)',
               borderRadius: 'var(--radius-lg)',
               padding: 'var(--space-4)',
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-              gap: 'var(--space-4)',
               fontSize: 'var(--text-xs)',
               color: 'var(--color-text-secondary)',
               lineHeight: 'var(--leading-relaxed)',

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { X, Lock, Mail, User, Loader2, AlertCircle } from 'lucide-react';
+import { X, Lock, Mail, User, Loader2, AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { loginAccount, signupAccount } from '../api';
 
 export function AuthForm({
@@ -15,6 +15,7 @@ export function AuthForm({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -184,18 +185,27 @@ export function AuthForm({
             )}
           </div>
           <div style={{ position: 'relative' }}>
-            <Lock size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)' }} />
+            <Lock size={14} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)', pointerEvents: 'none' }} />
             <input
               id="auth-password"
-              type="password"
+              type={showPassword ? 'text' : 'password'}
               className="input"
               placeholder="••••••••"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
-              style={{ width: '100%', paddingLeft: 32 }}
+              style={{ width: '100%', paddingLeft: 32, paddingRight: 40 }}
               required
             />
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              style={{ position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)', width: 30, height: 30 }}
+              onClick={() => setShowPassword((v) => !v)}
+              aria-label={showPassword ? 'Hide password' : 'Show password'}
+            >
+              {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
           </div>
         </div>
 

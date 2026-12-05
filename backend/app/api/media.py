@@ -8,6 +8,12 @@ from starlette.concurrency import run_in_threadpool
 
 from app.dependencies.auth import get_current_user, get_optional_current_user, require_owned_recording
 from app.services.auth_service import create_stream_token, verify_stream_token
+from app.services.job_queue_service import (
+    compute_stage_progress,
+    enqueue_job,
+    get_job,
+    update_job_progress,
+)
 
 from app.services.media_service import (
     ALLOWED_EXTENSIONS,
@@ -58,18 +64,22 @@ MIME_TYPES = {
 class MediaUploadResponse(BaseModel):
     success: bool
     message: str
+    job_id: Optional[str] = None
     recording_id: str
     original_filename: str
     saved_filename: str
     file_size: int
     media_type: str
     status: Optional[str] = "processing"
+    processing_stage: Optional[str] = "upload_completed"
+    stage_detail: Optional[str] = None
     progress_percent: Optional[int] = None
     stream_token: Optional[str] = None
 
 
 class RecordingStatusResponse(BaseModel):
     recording_id: str
+    job_id: Optional[str] = None
     original_filename: str
     saved_filename: str
     media_type: str
@@ -79,7 +89,9 @@ class RecordingStatusResponse(BaseModel):
     chunk_count: int = 0
     error_message: Optional[str] = None
     processing_stage: Optional[str] = None
+    stage_detail: Optional[str] = None
     progress_percent: Optional[int] = None
+    retryable: bool = True
     source_url: Optional[str] = None
     thumbnail_url: Optional[str] = None
     platform: Optional[str] = None
@@ -143,32 +155,115 @@ class UrlPreviewResponse(BaseModel):
 
 
 _STAGE_PROGRESS_PERCENT = {
+    "uploading": 5,
+    "upload_completed": 18,
     "queued": 5,
-    "validating_url": 12,
-    "fetching_metadata": 22,
-    "downloading_media": 38,
-    "normalizing_media": 48,
+    "validating_url": 10,
+    "fetching_metadata": 14,
+    "fetching_video": 14,
+    "downloading_media": 25,
+    "downloading": 25,
+    "normalizing_media": 50,
     "extracting_audio": 58,
-    "transcribing": 75,
-    "chunking_transcript": 86,
-    "generating_embeddings": 93,
+    "transcribing": 72,
+    "chunking_transcript": 85,
+    "generating_results": 86,
+    "generating_transcript": 86,
+    "generating_embeddings": 86,
+    "indexing": 97,
     "ready": 100,
     "completed": 100,
 }
 
 
-def _compute_job_progress(status_val: Optional[str], processing_stage: Optional[str]) -> Optional[int]:
-    if status_val == "ready":
-        return 100
-    if status_val == "failed":
-        return None
-    if processing_stage and processing_stage in _STAGE_PROGRESS_PERCENT:
-        return _STAGE_PROGRESS_PERCENT[processing_stage]
-    if status_val == "processing":
-        return 15
-    if status_val == "uploaded":
-        return 5
-    return None
+def _compute_job_progress(status_val: Optional[str], processing_stage: Optional[str], explicit_pct: Optional[int] = None) -> Optional[int]:
+    return compute_stage_progress(status_val, processing_stage, explicit_pct)
+
+
+def _merge_job_fields(meta: Dict[str, Any]) -> Dict[str, Any]:
+    """Enriches recordings_meta row with live job queue progress/detail when available."""
+    rec_id = meta.get("recording_id")
+    job_info: Optional[Dict[str, Any]] = None
+    if rec_id:
+        try:
+            job_info = get_job(rec_id)
+        except Exception:
+            job_info = None
+
+    effective_stage = meta.get("processing_stage")
+    stage_detail = None
+    explicit_pct = None
+    if job_info and meta.get("status") == "processing":
+        if float(job_info.get("updated_at") or 0.0) >= float(meta.get("updated_at") or 0.0):
+            effective_stage = job_info.get("stage") or effective_stage
+            stage_detail = job_info.get("stage_detail")
+            explicit_pct = job_info.get("progress_percent")
+
+    return {
+        "job_id": rec_id,
+        "effective_stage": effective_stage,
+        "stage_detail": stage_detail,
+        "progress_percent": _compute_job_progress(meta.get("status"), effective_stage, explicit_pct),
+    }
+
+
+def _is_recording_retryable(meta: Dict[str, Any]) -> bool:
+    if meta.get("status") != "failed":
+        return False
+    has_source_url = bool(
+        meta.get("source_url")
+        or (isinstance(meta.get("original_filename"), str) and meta["original_filename"].startswith(("http://", "https://")))
+    )
+    if not has_source_url:
+        return False
+    err_low = str(meta.get("error_message") or "").lower()
+    non_retryable_terms = (
+        "blocked server access",
+        "confirm you're not a bot",
+        "private or unavailable",
+        "private, restricted",
+        "drm-protected",
+        "unsupported url",
+        "not a supported",
+        "exceeds the maximum allowed limit",
+        "youtube downloading is restricted",
+    )
+    return not any(term in err_low for term in non_retryable_terms)
+
+
+def run_transcript_ingestion_background(
+    recording_id: str,
+    parsed_transcript: Dict[str, Any],
+    raise_on_error: bool = False,
+) -> None:
+    """Indexes a parsed user-supplied or authorized transcript in the background."""
+    try:
+        logger.info("Executing background transcript ingestion for recording '%s'...", recording_id)
+        outcome = ingest_recording(
+            recording_id=recording_id,
+            existing_transcript=parsed_transcript,
+            progress_callback=_make_stage_updater(recording_id),
+            detail_callback=_make_detail_updater(recording_id),
+        )
+        upsert_recording_meta(
+            recording_id=recording_id,
+            status="ready",
+            processing_stage="ready",
+            duration_seconds=outcome.get("duration_seconds"),
+            chunk_count=outcome.get("chunk_count", 0),
+        )
+        logger.info("Background transcript ingestion succeeded for recording '%s'.", recording_id)
+    except Exception as exc:
+        logger.error("Background transcript ingestion failed for recording '%s': %s", recording_id, exc, exc_info=True)
+        if raise_on_error:
+            raise
+        safe_msg = sanitize_error_message(exc)
+        upsert_recording_meta(
+            recording_id=recording_id,
+            status="failed",
+            processing_stage="failed",
+            error_message=safe_msg,
+        )
 
 
 # ---------------------------------------------------------
@@ -180,19 +275,47 @@ def _make_stage_updater(recording_id: str):
             recording_id=recording_id,
             processing_stage=stage_name,
         )
+        try:
+            update_job_progress(
+                recording_id,
+                stage=stage_name,
+                progress_percent=_compute_job_progress("processing", stage_name),
+            )
+        except Exception:
+            pass
     return _update_stage
 
 
-def run_ingestion_background(recording_id: str, file_path: Union[str, Path]) -> None:
+def _make_detail_updater(recording_id: str):
+    def _update_detail(stage_name: str, pct: Optional[int], detail_msg: Optional[str]) -> None:
+        try:
+            update_job_progress(
+                recording_id,
+                stage=stage_name,
+                progress_percent=pct,
+                stage_detail=detail_msg,
+            )
+        except Exception:
+            pass
+    return _update_detail
+
+
+def run_ingestion_background(
+    recording_id: str,
+    file_path: Union[str, Path],
+    raise_on_error: bool = False,
+) -> None:
     """
-    Executes the ingestion pipeline in a background thread without blocking the FastAPI event loop.
+    Executes the ingestion pipeline in a background worker without blocking the FastAPI event loop.
     Normalizes non-core uploaded formats to streamable .mp4/.m4a first, then updates recording metadata.
     """
     path_obj = Path(file_path).resolve()
+    detail_cb = _make_detail_updater(recording_id)
     try:
         logger.info("Executing background ingestion for recording '%s'...", recording_id)
         if path_obj.suffix.lower() not in {".mp4", ".mp3", ".wav", ".m4a"} and path_obj.is_file():
             upsert_recording_meta(recording_id=recording_id, processing_stage="normalizing_media")
+            detail_cb("extracting_audio", 48, "Optimizing uploaded media format...")
             normalized_path = normalize_uploaded_media(recording_id, path_obj)
             if normalized_path != path_obj and normalized_path.is_file():
                 upsert_recording_meta(
@@ -206,6 +329,7 @@ def run_ingestion_background(recording_id: str, file_path: Union[str, Path]) -> 
             recording_id=recording_id,
             media_path=path_obj,
             progress_callback=_make_stage_updater(recording_id),
+            detail_callback=detail_cb,
         )
         upsert_recording_meta(
             recording_id=recording_id,
@@ -217,6 +341,8 @@ def run_ingestion_background(recording_id: str, file_path: Union[str, Path]) -> 
         logger.info("Background ingestion succeeded for recording '%s'.", recording_id)
     except Exception as exc:
         logger.error("Background ingestion failed for recording '%s': %s", recording_id, exc, exc_info=True)
+        if raise_on_error:
+            raise
         safe_msg = sanitize_error_message(exc)
         upsert_recording_meta(
             recording_id=recording_id,
@@ -230,6 +356,7 @@ def run_url_ingestion_background(
     url: str,
     recording_id: str,
     requested_episode: Optional[str] = None,
+    raise_on_error: bool = False,
 ) -> None:
     """
     Executes the URL ingestion pipeline in a background worker thread.
@@ -243,6 +370,7 @@ def run_url_ingestion_background(
             recording_id=recording_id,
             requested_episode=requested_episode,
             progress_callback=_make_stage_updater(recording_id),
+            detail_callback=_make_detail_updater(recording_id),
         )
 
         # Determine media type accurately from downloaded media & pipeline outcome
@@ -271,9 +399,27 @@ def run_url_ingestion_background(
         logger.info("URL ingestion succeeded for recording '%s' (media_type=%s).", recording_id, detected_media_type)
     except Exception as exc:
         logger.error("URL ingestion failed for recording '%s': %s", recording_id, exc, exc_info=True)
+        if raise_on_error:
+            raise
         safe_msg = sanitize_error_message(exc)
+        enriched_title = None
+        enriched_thumb = None
+        try:
+            from app.services.url_ingestion_service import extract_youtube_video_id
+            from app.services.url_providers import fetch_official_youtube_metadata
+
+            vid = extract_youtube_video_id(url)
+            if vid:
+                official = fetch_official_youtube_metadata(vid)
+                if official and official.title:
+                    enriched_title = official.title
+                    enriched_thumb = official.thumbnail_url
+        except Exception:
+            pass
         upsert_recording_meta(
             recording_id=recording_id,
+            original_filename=enriched_title,
+            thumbnail_url=enriched_thumb,
             status="failed",
             processing_stage="failed",
             error_message=safe_msg,
@@ -312,29 +458,41 @@ async def upload_media(
         media_type=saved_media["media_type"],
         file_size=saved_media["file_size"],
         status="processing",
-        processing_stage="queued",
+        processing_stage="upload_completed",
         owner_user_id=current_user["id"],
     )
 
-    # 3. Trigger ingestion (async via BackgroundTasks, or offload synchronous work to threadpool)
+    # 3. Trigger ingestion (async via persistent job queue, or offload synchronous work to threadpool)
     if async_process:
-        background_tasks.add_task(run_ingestion_background, recording_id, saved_media["file_path"])
+        enqueue_job(
+            recording_id=recording_id,
+            job_type="file_ingest",
+            payload={"file_path": str(saved_media["file_path"])},
+            user_id=current_user["id"],
+            stage="upload_completed",
+            progress_percent=15,
+            stage_detail="Upload completed — starting audio extraction & transcription in background...",
+            max_attempts=1,
+        )
     else:
         await run_in_threadpool(run_ingestion_background, recording_id, saved_media["file_path"])
 
     meta = get_recording_meta(recording_id)
     current_status = meta.get("status", "processing") if meta else "processing"
-    current_stage = meta.get("processing_stage", "queued") if meta else "queued"
+    current_stage = meta.get("processing_stage", "upload_completed") if meta else "upload_completed"
 
     return MediaUploadResponse(
         success=True,
-        message="File uploaded successfully; processing started.",
+        message="Upload completed; processing continues in the background.",
+        job_id=recording_id,
         recording_id=recording_id,
         original_filename=saved_media["original_filename"],
         saved_filename=saved_media["saved_filename"],
         file_size=saved_media["file_size"],
         media_type=saved_media["media_type"],
         status=current_status,
+        processing_stage=current_stage,
+        stage_detail="Upload completed — starting audio extraction & transcription in background...",
         progress_percent=_compute_job_progress(current_status, current_stage),
         stream_token=create_stream_token(current_user["id"], recording_id),
     )
@@ -398,28 +556,40 @@ async def complete_chunked_upload_endpoint(
         media_type=saved_media["media_type"],
         file_size=saved_media["file_size"],
         status="processing",
-        processing_stage="queued",
+        processing_stage="upload_completed",
         owner_user_id=current_user["id"],
     )
 
     if async_process:
-        background_tasks.add_task(run_ingestion_background, recording_id, saved_media["file_path"])
+        enqueue_job(
+            recording_id=recording_id,
+            job_type="file_ingest",
+            payload={"file_path": str(saved_media["file_path"])},
+            user_id=current_user["id"],
+            stage="upload_completed",
+            progress_percent=15,
+            stage_detail="Upload completed — starting audio extraction & transcription in background...",
+            max_attempts=1,
+        )
     else:
         await run_in_threadpool(run_ingestion_background, recording_id, saved_media["file_path"])
 
     meta = get_recording_meta(recording_id)
     current_status = meta.get("status", "processing") if meta else "processing"
-    current_stage = meta.get("processing_stage", "queued") if meta else "queued"
+    current_stage = meta.get("processing_stage", "upload_completed") if meta else "upload_completed"
 
     return MediaUploadResponse(
         success=True,
-        message="File uploaded successfully; processing started.",
+        message="Upload completed; processing continues in the background.",
+        job_id=recording_id,
         recording_id=recording_id,
         original_filename=saved_media["original_filename"],
         saved_filename=saved_media["saved_filename"],
         file_size=saved_media["file_size"],
         media_type=saved_media["media_type"],
         status=current_status,
+        processing_stage=current_stage,
+        stage_detail="Upload completed — starting audio extraction & transcription in background...",
         progress_percent=_compute_job_progress(current_status, current_stage),
         stream_token=create_stream_token(current_user["id"], recording_id),
     )
@@ -480,8 +650,8 @@ async def preview_url_endpoint(
 
 @router.post(
     "/url",
-    status_code=status.HTTP_201_CREATED,
-    summary="Ingest media or podcast from URL",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue asynchronous media ingestion from URL",
 )
 async def ingest_url_endpoint(
     payload: UrlIngestRequest,
@@ -490,11 +660,11 @@ async def ingest_url_endpoint(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
-    Ingests media from a secure URL (direct media, podcast RSS, or compatible video source)
-    owned by the authenticated user.
+    Validates a URL quickly, creates a recording + durable SQLite processing job,
+    and returns HTTP 202 Accepted immediately with job_id / recording_id.
     """
     import uuid
-    from app.services.url_ingestion_service import validate_url_security
+    from app.services.url_ingestion_service import extract_youtube_video_id, validate_url_security
 
     clean_url = payload.url.strip()
     if not clean_url:
@@ -543,6 +713,7 @@ async def ingest_url_endpoint(
 
     initial_media_type = "video" if safe_url.lower().endswith((".mp4", ".webm")) else "audio"
     initial_saved_fn = f"{rec_id}.mp4" if initial_media_type == "video" else f"{rec_id}.media"
+    initial_platform = "youtube" if extract_youtube_video_id(safe_url) else None
 
     upsert_recording_meta(
         recording_id=rec_id,
@@ -551,18 +722,26 @@ async def ingest_url_endpoint(
         media_type=initial_media_type,
         file_size=0,
         status="processing",
-        processing_stage="validating_url",
+        processing_stage="queued",
         source_url=safe_url,
+        platform=initial_platform,
         owner_user_id=current_user["id"],
         clear_error=True,
     )
 
     if async_process:
-        background_tasks.add_task(
-            run_url_ingestion_background,
-            safe_url,
-            rec_id,
-            payload.requested_episode,
+        enqueue_job(
+            recording_id=rec_id,
+            job_type="url_ingest",
+            payload={
+                "url": safe_url,
+                "requested_episode": payload.requested_episode,
+            },
+            user_id=current_user["id"],
+            stage="queued",
+            progress_percent=5,
+            stage_detail="Queued for video metadata & download...",
+            max_attempts=2,
         )
     else:
         await run_in_threadpool(
@@ -573,13 +752,154 @@ async def ingest_url_endpoint(
         )
 
     meta = get_recording_meta(rec_id)
+    merged = _merge_job_fields(meta or {"recording_id": rec_id, "status": "processing", "processing_stage": "queued"})
     cur_status = meta.get("status", "processing") if meta else "processing"
-    cur_stage = meta.get("processing_stage", "validating_url") if meta else "validating_url"
+    cur_stage = merged["effective_stage"] or "queued"
     return {
         "success": True,
         "job_id": rec_id,
         "recording_id": rec_id,
-        "message": f"URL ingestion initiated for recording '{rec_id}'.",
+        "message": f"URL ingestion queued (job '{rec_id}').",
+        "status": cur_status,
+        "processing_stage": cur_stage,
+        "stage_detail": merged["stage_detail"],
+        "progress_percent": merged["progress_percent"],
+        "deduplicated": False,
+    }
+
+
+@router.post(
+    "/transcript",
+    status_code=status.HTTP_201_CREATED,
+    summary="Import a timestamped or plain transcript (optionally linked to a YouTube video URL)",
+)
+async def import_transcript_endpoint(
+    background_tasks: BackgroundTasks,
+    transcript_text: Optional[str] = Form(default=None),
+    title: Optional[str] = Form(default=None),
+    source_url: Optional[str] = Form(default=None),
+    duration_seconds: Optional[float] = Form(default=None),
+    file: Optional[UploadFile] = File(default=None),
+    async_process: bool = Query(True),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """
+    Creates a searchable, timestamp-indexed EchoTrace recording directly from a pasted
+    transcript or uploaded .srt, .vtt, .txt, or .json transcript file.
+    Ideal when cloud server IPs are blocked from downloading media from third-party hosts.
+    """
+    import uuid
+    from app.services.transcript_import_service import MAX_TRANSCRIPT_BYTES, parse_imported_transcript
+    from app.services.url_ingestion_service import extract_youtube_video_id, validate_url_security
+    from app.services.url_providers import (
+        AVAILABILITY_ACCESS_RESTRICTED,
+        URLSourceError,
+        fetch_official_youtube_metadata,
+    )
+
+    upload_filename: Optional[str] = None
+    raw_text = (transcript_text or "").strip()
+    if file is not None:
+        upload_filename = file.filename
+        raw_bytes = await file.read(MAX_TRANSCRIPT_BYTES + 1)
+        if len(raw_bytes) > MAX_TRANSCRIPT_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Transcript file exceeds the maximum allowed text limit of 10 MB.",
+            )
+        raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+
+    safe_url: Optional[str] = None
+    official_title: Optional[str] = None
+    official_thumb: Optional[str] = None
+    resolved_platform = "transcript"
+    duration_hint = duration_seconds
+
+    if source_url and source_url.strip():
+        try:
+            safe_url = await run_in_threadpool(validate_url_security, source_url.strip())
+        except (ValueError, TypeError) as sec_err:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=sanitize_error_message(sec_err) or "Invalid source URL.",
+            )
+        vid = extract_youtube_video_id(safe_url)
+        if vid:
+            resolved_platform = "youtube"
+            try:
+                official = await run_in_threadpool(fetch_official_youtube_metadata, vid)
+                if official is not None:
+                    if official.availability == AVAILABILITY_ACCESS_RESTRICTED:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=official.reason or "This video is private or unavailable.",
+                        )
+                    official_title = official.title
+                    official_thumb = official.thumbnail_url
+                    if duration_hint is None and official.duration_seconds is not None:
+                        duration_hint = official.duration_seconds
+            except URLSourceError as src_err:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=sanitize_error_message(src_err) or str(src_err),
+                )
+
+    try:
+        parsed_transcript = parse_imported_transcript(
+            raw_text,
+            filename=upload_filename,
+            duration_hint_seconds=duration_hint,
+        )
+    except (ValueError, TypeError) as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=sanitize_error_message(val_err) or str(val_err),
+        )
+
+    rec_id = str(uuid.uuid4())
+    segments = parsed_transcript.get("segments") or []
+    derived_dur = round(max((float(s["end"]) for s in segments), default=0.0), 2)
+    clean_title = (title or "").strip() or official_title or upload_filename or safe_url or "Imported Transcript"
+
+    upsert_recording_meta(
+        recording_id=rec_id,
+        original_filename=clean_title,
+        saved_filename=f"{rec_id}.transcript",
+        media_type="transcript",
+        file_size=len(raw_text.encode("utf-8", errors="ignore")),
+        status="processing",
+        processing_stage="queued",
+        duration_seconds=derived_dur,
+        source_url=safe_url,
+        thumbnail_url=official_thumb,
+        platform=resolved_platform,
+        owner_user_id=current_user["id"],
+        clear_error=True,
+    )
+
+    if async_process:
+        enqueue_job(
+            recording_id=rec_id,
+            job_type="transcript_ingest",
+            payload={"parsed_transcript": parsed_transcript},
+            user_id=current_user["id"],
+            stage="queued",
+            progress_percent=5,
+            stage_detail="Queued for searchable transcript indexing...",
+            max_attempts=1,
+        )
+    else:
+        await run_in_threadpool(run_transcript_ingestion_background, rec_id, parsed_transcript)
+
+    meta = get_recording_meta(rec_id)
+    cur_status = meta.get("status", "processing") if meta else "processing"
+    cur_stage = meta.get("processing_stage", "queued") if meta else "queued"
+    return {
+        "success": True,
+        "job_id": rec_id,
+        "recording_id": rec_id,
+        "media_type": "transcript",
+        "message": "Transcript received; indexing started.",
         "status": cur_status,
         "processing_stage": cur_stage,
         "progress_percent": _compute_job_progress(cur_status, cur_stage),
@@ -627,20 +947,33 @@ async def retry_recording_endpoint(
             detail="Only failed URL imports can be retried automatically.",
         )
 
+    if not _is_recording_retryable(meta):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This URL import cannot be retried automatically because the remote server blocked access "
+                "or the media violates format/duration restrictions. Use Import Transcript or upload the file directly."
+            ),
+        )
+
     upsert_recording_meta(
         recording_id=clean_id,
         status="processing",
-        processing_stage="validating_url",
+        processing_stage="queued",
         source_url=retry_url,
         clear_error=True,
     )
 
     if async_process:
-        background_tasks.add_task(
-            run_url_ingestion_background,
-            retry_url,
-            clean_id,
-            None,
+        enqueue_job(
+            recording_id=clean_id,
+            job_type="url_ingest",
+            payload={"url": retry_url, "requested_episode": None},
+            user_id=current_user["id"],
+            stage="queued",
+            progress_percent=5,
+            stage_detail="Queued for retry...",
+            max_attempts=2,
         )
     else:
         await run_in_threadpool(
@@ -670,14 +1003,21 @@ async def list_recordings(
     Returns recordings owned by the authenticated user.
     """
     records = list_recordings_meta(owner_user_id=current_user["id"])
-    return [
-        RecordingStatusResponse(
-            **r,
-            progress_percent=_compute_job_progress(r.get("status"), r.get("processing_stage")),
-            stream_token=create_stream_token(current_user["id"], r["recording_id"]),
+    responses: List[RecordingStatusResponse] = []
+    for r in records:
+        merged = _merge_job_fields(r)
+        payload = {**r, "processing_stage": merged["effective_stage"]}
+        responses.append(
+            RecordingStatusResponse(
+                **payload,
+                job_id=merged["job_id"],
+                stage_detail=merged["stage_detail"],
+                progress_percent=merged["progress_percent"],
+                retryable=_is_recording_retryable(r),
+                stream_token=create_stream_token(current_user["id"], r["recording_id"]),
+            )
         )
-        for r in records
-    ]
+    return responses
 
 
 @router.get(
@@ -690,17 +1030,27 @@ async def list_recordings(
     response_model=RecordingStatusResponse,
     include_in_schema=False,
 )
+@router.get(
+    "/jobs/{recording_id}",
+    response_model=RecordingStatusResponse,
+    summary="Get background job status by job_id / recording_id",
+)
 async def get_status(
     recording_id: str,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> RecordingStatusResponse:
     """
-    Returns the processing status, duration, chunk count, and any error message for an owned recording.
+    Returns the processing status, live worker stage & progress, duration, chunk count, and error message.
     """
     meta = require_owned_recording(recording_id, current_user["id"])
+    merged = _merge_job_fields(meta)
+    payload = {**meta, "processing_stage": merged["effective_stage"]}
     return RecordingStatusResponse(
-        **meta,
-        progress_percent=_compute_job_progress(meta.get("status"), meta.get("processing_stage")),
+        **payload,
+        job_id=merged["job_id"],
+        stage_detail=merged["stage_detail"],
+        progress_percent=merged["progress_percent"],
+        retryable=_is_recording_retryable(meta),
         stream_token=create_stream_token(current_user["id"], meta["recording_id"]),
     )
 

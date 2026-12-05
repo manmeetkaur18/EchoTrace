@@ -258,7 +258,7 @@ export default function SettingsPage({
     {
       id: 'uploading',
       title: 'How uploading and links work',
-      body: 'You can upload MP4 videos or MP3, WAV, and M4A audio files up to 100 MB directly from your computer. You can also preview and import public video pages, direct media links, and podcast feeds using the Add a Link tab.',
+      body: 'You can upload MP4, MOV, MKV, WebM, AVI, or M4V videos and MP3, WAV, M4A, OGG, FLAC, or AAC audio files (up to 1 GB / 3 hours) directly from your computer or phone. You can also import supported public links or transcripts from the Add Recording modal.',
     },
     {
       id: 'search-qa',
@@ -349,10 +349,8 @@ export default function SettingsPage({
                 </div>
 
                 <div
+                  className="grid-auto-170"
                   style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                    gap: 'var(--space-3)',
                     background: 'var(--color-bg-elevated)',
                     padding: 'var(--space-3) var(--space-4)',
                     borderRadius: 'var(--radius-lg)',
@@ -534,10 +532,8 @@ export default function SettingsPage({
               </div>
 
               <div
+                className="grid-auto-170"
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
-                  gap: 'var(--space-3)',
                   background: 'var(--color-bg-elevated)',
                   padding: 'var(--space-4)',
                   borderRadius: 'var(--radius-lg)',
@@ -880,15 +876,15 @@ export default function SettingsPage({
                     Workspace Shortcuts
                   </span>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 'var(--text-xs)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--space-2)', fontSize: 'var(--text-xs)' }}>
                   <span style={{ color: 'var(--color-text-secondary)' }}>Send a question</span>
                   <kbd style={{ background: 'var(--color-bg-input)', border: '1px solid var(--color-border-default)', padding: '2px 8px', borderRadius: 'var(--radius-sm)', fontFamily: 'var(--font-mono)' }}>Enter</kbd>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 'var(--text-xs)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--space-2)', fontSize: 'var(--text-xs)' }}>
                   <span style={{ color: 'var(--color-text-secondary)' }}>Add a line break in your question</span>
                   <kbd style={{ background: 'var(--color-bg-input)', border: '1px solid var(--color-border-default)', padding: '2px 8px', borderRadius: 'var(--radius-sm)', fontFamily: 'var(--font-mono)' }}>Shift + Enter</kbd>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 'var(--text-xs)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--space-2)', fontSize: 'var(--text-xs)' }}>
                   <span style={{ color: 'var(--color-text-secondary)' }}>Jump playback to a spoken moment</span>
                   <span style={{ color: 'var(--color-text-muted)' }}>Click any timestamp or transcript line</span>
                 </div>

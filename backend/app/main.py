@@ -1,8 +1,10 @@
+from contextlib import asynccontextmanager
 import importlib.util
 import inspect
 import logging
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlparse
@@ -17,6 +19,7 @@ from app.routers.rag import router as rag_router
 from app.services.audio_service import get_max_video_duration_seconds, resolve_ffmpeg_executable
 from app.services.media_service import get_max_upload_size_mb
 from app.services.registry_service import is_production_env
+from app.worker import is_embedded_worker_enabled, start_embedded_worker, stop_embedded_worker
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +83,23 @@ def get_allowed_origin_regex() -> Optional[str]:
     return None
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    is_test_runner = "unittest" in sys.modules or bool(os.getenv("PYTEST_CURRENT_TEST"))
+    if not is_test_runner:
+        start_embedded_worker()
+    try:
+        yield
+    finally:
+        if not is_test_runner:
+            stop_embedded_worker()
+
+
 _fastapi_kwargs = {
     "title": "EchoTrace",
     "description": "AI-powered multimedia search and evidence retrieval platform",
     "version": "1.0.0",
+    "lifespan": lifespan,
 }
 if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
     _fastapi_kwargs["telemetry"] = {
@@ -138,6 +154,14 @@ def health_check():
     origins = get_allowed_cors_origins()
     regex = get_allowed_origin_regex()
     ffmpeg_bin = resolve_ffmpeg_executable()
+    yt_dlp_spec = importlib.util.find_spec("yt_dlp")
+    yt_dlp_version = None
+    if yt_dlp_spec is not None:
+        try:
+            import yt_dlp.version
+            yt_dlp_version = getattr(yt_dlp.version, "__version__", None)
+        except Exception:
+            yt_dlp_version = None
     return {
         "status": "healthy",
         "environment": "production" if is_production_env() else "development",
@@ -145,5 +169,10 @@ def health_check():
         "max_upload_size_mb": get_max_upload_size_mb(),
         "max_duration_seconds": int(get_max_video_duration_seconds()),
         "ffmpeg_available": bool(shutil.which("ffmpeg") or ffmpeg_bin != "ffmpeg"),
-        "yt_dlp_available": importlib.util.find_spec("yt_dlp") is not None,
+        "yt_dlp_available": yt_dlp_spec is not None,
+        "yt_dlp_version": yt_dlp_version,
+        "yt_dlp_ejs_available": importlib.util.find_spec("yt_dlp_ejs") is not None,
+        "js_runtime_available": bool(shutil.which("node") or shutil.which("deno")),
+        "youtube_api_configured": bool(os.getenv("YOUTUBE_API_KEY", "").strip()),
+        "worker_enabled": is_embedded_worker_enabled(),
     }

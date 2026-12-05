@@ -7,6 +7,7 @@ import {
   Layers,
   ArrowRight,
   FileAudio,
+  FileText,
   Film,
   Mic,
   ChevronRight,
@@ -74,7 +75,7 @@ export default function SearchPage({ recordings }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
           {/* Target Recording Selector */}
           <div className="card card-sm" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 'var(--space-3)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', minWidth: 0, flex: '1 1 220px', maxWidth: '100%' }}>
               <div style={{
                 width: 34,
                 height: 34,
@@ -83,22 +84,30 @@ export default function SearchPage({ recordings }) {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                color: 'var(--color-accent-fg)'
+                color: 'var(--color-accent-fg)',
+                flexShrink: 0
               }}>
-                {selectedRecording?.media_type === 'video' ? <Film size={16} /> : <Mic size={16} />}
+                {selectedRecording?.media_type === 'transcript'
+                  ? <FileText size={16} />
+                  : selectedRecording?.media_type === 'video'
+                    ? <Film size={16} />
+                    : <Mic size={16} />}
               </div>
-              <div>
+              <div style={{ minWidth: 0, flex: 1 }}>
                 <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                   Recording
                 </p>
                 <select
                   className="input"
                   style={{
-                    padding: '4px 8px',
+                    padding: '6px 8px',
                     fontSize: 'var(--text-sm)',
                     fontWeight: 'var(--weight-medium)',
                     marginTop: 2,
-                    background: 'var(--color-bg-overlay)'
+                    background: 'var(--color-bg-overlay)',
+                    width: '100%',
+                    maxWidth: '100%',
+                    textOverflow: 'ellipsis',
                   }}
                   value={selectedRecordingId}
                   onChange={e => setSelectedRecordingId(e.target.value)}
@@ -124,7 +133,7 @@ export default function SearchPage({ recordings }) {
           </div>
 
           {/* AI Search & Q&A Panel */}
-          <div style={{ minHeight: 520 }}>
+          <div className="search-rag-container">
             <AIChatPanel
               activeRecordingId={selectedRecordingId}
               onSeek={handleSeekFromSearch}

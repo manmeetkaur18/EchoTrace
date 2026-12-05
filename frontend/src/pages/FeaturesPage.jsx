@@ -59,13 +59,7 @@ export default function FeaturesPage({ publicOverview, user, onRequestUpload }) 
       </div>
 
       {/* Feature Grid */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-          gap: 'var(--space-4)',
-        }}
-      >
+      <div className="grid-auto-260">
         {features.map((feat) => {
           const Icon = ICON_MAP[feat.id] || CheckCircle2;
           return (
@@ -137,7 +131,7 @@ export default function FeaturesPage({ publicOverview, user, onRequestUpload }) 
             </span>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 'var(--space-4)' }}>
+          <div className="grid-auto-260">
             <div style={{ background: 'var(--color-bg-elevated)', border: '1px solid var(--color-border-subtle)', borderRadius: 'var(--radius-lg)', padding: 'var(--space-4)', display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
               <p style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-semibold)', color: 'var(--color-text-muted)', textTransform: 'uppercase' }}>
                 Sample Timestamped Transcript

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -25,6 +25,17 @@ export default function AppSidebar({
 }) {
   const closeMobile = () => setSidebarOpen(false);
 
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setSidebarOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sidebarOpen, setSidebarOpen]);
+
   return (
     <>
       {/* Mobile overlay */}
@@ -45,8 +56,7 @@ export default function AppSidebar({
             <div className="sidebar-logo-tagline">Searchable Recordings</div>
           </div>
           <button
-            className="btn btn-ghost btn-icon btn-sm hamburger-btn"
-            style={{ marginLeft: 'auto', display: 'flex' }}
+            className="btn btn-ghost btn-icon btn-sm sidebar-close-btn"
             onClick={closeMobile}
             aria-label="Close sidebar"
           >

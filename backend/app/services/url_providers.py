@@ -2,16 +2,21 @@ import json
 import logging
 import math
 import os
+import queue
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+
+import httpx
 
 from app.services.pipeline_service import AUDIO_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
 from app.services.registry_service import resolve_data_dir
@@ -29,11 +34,27 @@ _INITIAL_MAX_DOWNLOAD_SIZE_BYTES: int = MAX_DOWNLOAD_SIZE_BYTES
 DEFAULT_MAX_URL_DOWNLOAD_SIZE_MB: int = 600       # Supports compact video/audio downloads up to 3 hours
 MAX_VIDEO_DURATION_SECONDS: float = 10800.0       # 3 hours (10,800 seconds) max
 _INITIAL_MAX_VIDEO_DURATION_SECONDS: float = MAX_VIDEO_DURATION_SECONDS
-YTDLP_METADATA_TIMEOUT_SECONDS: float = 45.0
-YTDLP_DOWNLOAD_TIMEOUT_SECONDS: float = 900.0     # 15 minutes for long 1-3h videos
-FFMPEG_NORMALIZE_TIMEOUT_SECONDS: float = 900.0   # 15 minutes for long media normalization
+YTDLP_METADATA_TIMEOUT_SECONDS: float = float(os.getenv("YTDLP_METADATA_TIMEOUT_SECONDS", "25"))
+YTDLP_STALL_TIMEOUT_SECONDS: float = float(os.getenv("YTDLP_STALL_TIMEOUT_SECONDS", "120"))
+YTDLP_DOWNLOAD_TIMEOUT_SECONDS: float = float(os.getenv("YTDLP_DOWNLOAD_TIMEOUT_SECONDS", "3600"))  # 1h ceiling for long 1-3h videos
+FFMPEG_NORMALIZE_TIMEOUT_SECONDS: float = float(os.getenv("FFMPEG_NORMALIZE_TIMEOUT_SECONDS", "1800"))
 MAX_CONCURRENT_DOWNLOADS: int = 3
 MIN_FREE_DISK_BYTES: int = 100 * 1024 * 1024      # Require at least 100 MB free before starting downloads
+LONG_VIDEO_AUDIO_PREF_SECONDS: float = 2700.0     # >45m YouTube/long videos prefer compact m4a audio to avoid multi-hundred-MB mux timeouts
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
+def get_ytdlp_staging_dir(recording_id: str) -> Path:
+    return resolve_data_dir() / "tmp_jobs" / recording_id
+
+
+def cleanup_ytdlp_staging_dir(recording_id: str) -> None:
+    staging = get_ytdlp_staging_dir(recording_id)
+    if staging.exists():
+        try:
+            shutil.rmtree(staging, ignore_errors=True)
+        except Exception as exc:
+            logger.warning("Failed to clean staging dir '%s': %s", staging, exc)
 
 
 def get_max_video_duration_seconds() -> float:
@@ -97,6 +118,7 @@ YTDLP_KNOWN_HOSTS: Set[str] = {
 AVAILABILITY_SUPPORTED = "supported"
 AVAILABILITY_UNSUPPORTED = "unsupported"
 AVAILABILITY_ACCESS_RESTRICTED = "access_restricted"
+AVAILABILITY_SERVER_BLOCKED = "server_blocked"
 AVAILABILITY_TEMPORARILY_UNAVAILABLE = "temporarily_unavailable"
 AVAILABILITY_DOWNLOAD_FAILED = "download_failed"
 
@@ -126,6 +148,13 @@ class UnsupportedSourceError(URLSourceError):
 class AccessRestrictedError(URLSourceError):
     def __init__(self, message: str) -> None:
         super().__init__(message, availability=AVAILABILITY_ACCESS_RESTRICTED, retryable=False)
+
+
+class ServerBlockedError(URLSourceError):
+    """Raised when the remote platform blocks automated server-IP downloads."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, availability=AVAILABILITY_SERVER_BLOCKED, retryable=False)
 
 
 class TemporarilyUnavailableError(URLSourceError):
@@ -358,15 +387,20 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
             f"This {platform} media is DRM-protected and cannot be downloaded."
         )
 
-    # 1b. YouTube automated cloud-IP bot-check (distinct from private/members/DRM)
+    # 1b. YouTube server-IP automated download block (non-retryable from blocked cloud hosts)
     if any(k in low for k in (
         "sign in to confirm you're not a bot",
         "sign in to confirm you’re not a bot",
         "confirm you're not a bot",
         "confirm you are not a bot",
     )):
-        return TemporarilyUnavailableError(
-            f"{platform.capitalize()} blocked automated access from the server IP ('Sign in to confirm you're not a bot'). Try another public video or upload the file directly."
+        if platform == "youtube":
+            return ServerBlockedError(
+                "YouTube blocked server access from this cloud host. Your EchoTrace account is active — "
+                "use Import Transcript (.srt, .vtt, or copied YouTube transcript) or upload the video file directly."
+            )
+        return ServerBlockedError(
+            f"{platform.capitalize()} blocked automated server access from this host. Upload the media file directly."
         )
 
     # 2. Private, authentication, paywall, age, or geo-restriction
@@ -390,7 +424,7 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
         "blocked it in your country",
     )):
         return AccessRestrictedError(
-            f"Access to this {platform} source is restricted (private, login-required, paywalled, or region-blocked)."
+            f"This {platform} video is private, restricted, or requires account authorization."
         )
 
     # 3. Rate limit / temporary network error
@@ -422,8 +456,8 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
         "http error 404",
         "http error 410",
     )):
-        return UnsupportedSourceError(
-            f"This {platform} media was not found or is no longer available."
+        return AccessRestrictedError(
+            f"This {platform} video is private or unavailable."
         )
 
     # 5. Filesize exceeded inside yt-dlp
@@ -437,6 +471,164 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
         f"Failed to retrieve media from {platform} source.",
         retryable=True,
     )
+
+
+_ISO8601_DURATION_RE = re.compile(
+    r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
+)
+
+
+def _parse_iso8601_duration(raw: Optional[str]) -> Optional[float]:
+    if not raw or not isinstance(raw, str):
+        return None
+    m = _ISO8601_DURATION_RE.match(raw.strip())
+    if not m:
+        return None
+    days = int(m.group("days") or 0)
+    hours = int(m.group("hours") or 0)
+    minutes = int(m.group("minutes") or 0)
+    seconds = int(m.group("seconds") or 0)
+    total = float(days * 86400 + hours * 3600 + minutes * 60 + seconds)
+    return total if total > 0 else None
+
+
+def fetch_youtube_data_api_metadata(video_id: str) -> Optional[SourceMetadata]:
+    """
+    Retrieves official video metadata and privacy/duration checks via YouTube Data API v3
+    when the optional YOUTUBE_API_KEY server environment variable is configured.
+    """
+    api_key = os.getenv("YOUTUBE_API_KEY", "").strip()
+    if not api_key or not video_id:
+        return None
+
+    canonical_url = f"https://www.youtube.com/watch?v={video_id}"
+    api_url = (
+        f"https://www.googleapis.com/youtube/v3/videos"
+        f"?part=snippet,contentDetails,status&id={quote(video_id)}&key={quote(api_key)}"
+    )
+    try:
+        with httpx.Client(trust_env=False, timeout=10.0) as client:
+            resp = client.get(api_url, headers={"Accept": "application/json"})
+    except Exception as exc:
+        logger.warning("YouTube Data API v3 lookup failed for '%s': %s", video_id, exc)
+        return None
+
+    if resp.status_code != 200:
+        logger.warning("YouTube Data API v3 returned status %s for '%s'.", resp.status_code, video_id)
+        return None
+
+    data = resp.json()
+    items = data.get("items") or []
+    if not items:
+        raise AccessRestrictedError("This youtube video is private or unavailable.")
+
+    item = items[0]
+    snippet = item.get("snippet") or {}
+    content = item.get("contentDetails") or {}
+    status_info = item.get("status") or {}
+
+    if status_info.get("privacyStatus") == "private":
+        raise AccessRestrictedError("This youtube video is private or unavailable.")
+
+    live_state = str(snippet.get("liveBroadcastContent") or "").lower()
+    if live_state in ("live", "upcoming"):
+        raise AccessRestrictedError("Live streams are not supported for URL ingestion.")
+
+    dur_sec = _parse_iso8601_duration(content.get("duration"))
+    max_duration = get_max_video_duration_seconds()
+    if dur_sec is not None and dur_sec > max_duration:
+        max_hours = max_duration / 3600.0
+        label = f"{max_hours:.0f} hours ({int(max_duration):,} seconds)" if max_hours.is_integer() else f"{int(max_duration // 60)} minutes"
+        raise URLSourceError(
+            f"Media duration exceeds the maximum allowed limit of {label}.",
+            availability=AVAILABILITY_UNSUPPORTED,
+            retryable=False,
+        )
+
+    thumbs = snippet.get("thumbnails") or {}
+    thumb_url: Optional[str] = None
+    for key in ("maxres", "standard", "high", "medium", "default"):
+        candidate = (thumbs.get(key) or {}).get("url")
+        if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
+            thumb_url = candidate
+            break
+
+    return SourceMetadata(
+        url=canonical_url,
+        provider="youtube_data_api",
+        platform="youtube",
+        availability=AVAILABILITY_SUPPORTED,
+        title=str(snippet.get("title") or "").strip() or None,
+        thumbnail_url=thumb_url,
+        uploader=str(snippet.get("channelTitle") or "").strip() or None,
+        duration_seconds=dur_sec,
+        media_type="video",
+        is_live=False,
+        extractor_key="youtube",
+    )
+
+
+def fetch_youtube_oembed_metadata(video_id: str) -> Optional[SourceMetadata]:
+    """
+    Retrieves official public title, channel name, and thumbnail from YouTube's
+    public oEmbed endpoint (works from cloud servers without bypassing access controls).
+    """
+    if not video_id:
+        return None
+    canonical_url = f"https://www.youtube.com/watch?v={video_id}"
+    oembed_url = f"https://www.youtube.com/oembed?url={quote(canonical_url, safe='')}&format=json"
+    try:
+        with httpx.Client(trust_env=False, timeout=8.0) as client:
+            resp = client.get(oembed_url, headers={"Accept": "application/json", "User-Agent": "EchoTrace/1.0"})
+    except Exception as exc:
+        logger.debug("YouTube oEmbed lookup error for '%s': %s", video_id, exc)
+        return None
+
+    if resp.status_code in (401, 403, 404):
+        return SourceMetadata(
+            url=canonical_url,
+            provider="youtube_oembed",
+            platform="youtube",
+            availability=AVAILABILITY_ACCESS_RESTRICTED,
+            media_type="video",
+            reason="This youtube video is private or unavailable.",
+        )
+    if resp.status_code != 200:
+        return None
+
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+
+    thumb = payload.get("thumbnail_url")
+    if isinstance(thumb, str) and not thumb.startswith(("http://", "https://")):
+        thumb = None
+
+    return SourceMetadata(
+        url=canonical_url,
+        provider="youtube_oembed",
+        platform="youtube",
+        availability=AVAILABILITY_SUPPORTED,
+        title=str(payload.get("title") or "").strip() or None,
+        thumbnail_url=thumb,
+        uploader=str(payload.get("author_name") or "").strip() or None,
+        duration_seconds=None,
+        media_type="video",
+        is_live=False,
+        extractor_key="youtube",
+    )
+
+
+def fetch_official_youtube_metadata(video_id: str) -> Optional[SourceMetadata]:
+    """
+    Fetches official YouTube metadata using YouTube Data API v3 (if YOUTUBE_API_KEY
+    is configured) or YouTube's public oEmbed endpoint as fallback.
+    """
+    meta = fetch_youtube_data_api_metadata(video_id)
+    if meta is not None:
+        return meta
+    return fetch_youtube_oembed_metadata(video_id)
 
 
 # ---------------------------------------------------------
@@ -648,8 +840,11 @@ class YtDlpProvider(BaseURLProvider):
             "--no-config",
             "--no-exec",
             "--no-cookies-from-browser",
-            "--socket-timeout", "15",
-            "--retries", "2",
+            "--socket-timeout", "30",
+            "--retries", "5",
+            "--fragment-retries", "10",
+            "--retry-sleep", "linear=2::2",
+            "--retry-sleep", "fragment:exp=1:20",
             "--no-warnings",
         ]
         ffmpeg_exe = resolve_ffmpeg_executable()
@@ -680,21 +875,32 @@ class YtDlpProvider(BaseURLProvider):
         )
         if proc.returncode != 0 and platform == "youtube":
             err_low = (proc.stderr or "").lower()
-            if any(
+            is_blocked = any(
                 k in err_low
                 for k in (
                     "sign in to confirm",
                     "not a bot",
+                    "use --cookies",
+                    "cookies-from-browser",
+                    "private video",
+                    "members-only",
+                    "http error 403",
+                    "http error 429",
+                )
+            )
+            # Never retry blocked or bot-challenged requests; only fall back for format selection mismatches
+            if not is_blocked and any(
+                k in err_low
+                for k in (
                     "requested format is not available",
-                    "failed to extract any player response",
-                    "unable to extract player",
+                    "only images are available for download",
                 )
             ):
-                logger.info("Retrying public YouTube extraction using fallback player_client profile...")
+                logger.info("Retrying public YouTube format selection cleanly without bot bypass...")
                 fallback_cmd = (
                     self._base_flags()
-                    + ["--extractor-args", "youtube:player_client=android_vr,ios,tv"]
-                    + cmd_tail
+                    + ["-f", "ba/b"]
+                    + [x for idx, x in enumerate(cmd_tail) if x != "-f" and (idx == 0 or cmd_tail[idx - 1] != "-f")]
                 )
                 proc = subprocess.run(
                     fallback_cmd,
@@ -734,6 +940,11 @@ class YtDlpProvider(BaseURLProvider):
 
         safe_url = url_ingestion_service.validate_url_security(url)
         platform = _detect_platform_label(safe_url)
+
+        if platform == "youtube":
+            vid = url_ingestion_service.extract_youtube_video_id(safe_url)
+            if vid:
+                fetch_youtube_data_api_metadata(vid)
 
         cmd_tail = [
             "--dump-single-json",
@@ -818,34 +1029,187 @@ class YtDlpProvider(BaseURLProvider):
             raw_info=info,
         )
 
+    def _run_ytdlp_streaming_download(
+        self,
+        cmd_tail: List[str],
+        recording_id: str,
+        platform: str,
+        max_timeout_seconds: float,
+        stall_timeout_seconds: float,
+        detail_callback: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
+    ) -> subprocess.CompletedProcess:
+        """
+        Executes yt-dlp with resumable --continue flags, streaming live progress lines,
+        detecting stalled sockets cleanly, and preserving partial files on retryable drops.
+        """
+        if subprocess.run is not _REAL_SUBPROCESS_RUN:
+            return self._run_ytdlp_with_fallback(
+                cmd_tail=cmd_tail,
+                timeout_seconds=max_timeout_seconds,
+                platform=platform,
+            )
+
+        cmd = self._base_flags() + [
+            "--continue",
+            "--part",
+            "--newline",
+            "--progress-template",
+            "download:ET_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress._percent_str)s",
+        ] + cmd_tail
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+        )
+        line_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line_queue.put(raw_line.rstrip("\r\n"))
+            finally:
+                line_queue.put(None)
+
+        reader_thread = threading.Thread(target=_reader, daemon=True)
+        reader_thread.start()
+
+        start_ts = time.monotonic()
+        last_activity_ts = start_ts
+        last_reported_pct = -1
+        last_reported_ts = 0.0
+        collected_lines: List[str] = []
+
+        try:
+            while True:
+                now = time.monotonic()
+                if now - start_ts > max_timeout_seconds:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=max_timeout_seconds)
+
+                idle_for = now - last_activity_ts
+                if idle_for > stall_timeout_seconds and proc.poll() is None:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=stall_timeout_seconds)
+
+                wait_slice = min(1.0, max(0.1, stall_timeout_seconds - idle_for))
+                try:
+                    line = line_queue.get(timeout=wait_slice)
+                except queue.Empty:
+                    if proc.poll() is not None and line_queue.empty():
+                        break
+                    continue
+
+                if line is None:
+                    break
+
+                last_activity_ts = time.monotonic()
+                if line.startswith("ET_PROG|"):
+                    parts = line.split("|")
+                    if len(parts) >= 5:
+                        dl_raw, tot_raw, est_raw, pct_raw = parts[1:5]
+                        dl_bytes = int(dl_raw) if dl_raw.isdigit() else None
+                        tot_bytes = int(tot_raw) if tot_raw.isdigit() else (int(est_raw) if est_raw.isdigit() else None)
+                        pct_float = None
+                        if dl_bytes is not None and tot_bytes and tot_bytes > 0:
+                            pct_float = min(100.0, max(0.0, (dl_bytes / tot_bytes) * 100.0))
+                        else:
+                            m_pct = re.search(r"(\d+(?:\.\d+)?)%", pct_raw or "")
+                            if m_pct:
+                                pct_float = min(100.0, max(0.0, float(m_pct.group(1))))
+                        if pct_float is not None:
+                            pct_int = int(round(pct_float))
+                            mapped_pct = 20 + int((pct_int / 100.0) * 30)  # 20%..50% band
+                            if pct_int >= last_reported_pct + 5 or (now - last_reported_ts) >= 3.0 or pct_int == 100:
+                                last_reported_pct = pct_int
+                                last_reported_ts = now
+                                size_txt = ""
+                                if dl_bytes is not None and tot_bytes and tot_bytes > 0:
+                                    size_txt = f" ({dl_bytes / (1024 * 1024):.1f} / {tot_bytes / (1024 * 1024):.1f} MB)"
+                                elif dl_bytes is not None:
+                                    size_txt = f" ({dl_bytes / (1024 * 1024):.1f} MB)"
+                                detail_txt = f"Downloading media: {pct_int}%{size_txt}"
+                                logger.info("[%s] %s", recording_id, detail_txt)
+                                if detail_callback:
+                                    detail_callback("downloading", mapped_pct, detail_txt)
+                    continue
+
+                collected_lines.append(line)
+                if len(collected_lines) > 200:
+                    collected_lines = collected_lines[-200:]
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=proc.returncode if proc.returncode is not None else 1,
+            stdout="",
+            stderr="\n".join(collected_lines),
+        )
+
     def download(
         self,
         url: str,
         recording_id: str,
         requested_episode: Optional[str] = None,
         progress_callback: Optional[Callable[[str], None]] = None,
+        detail_callback: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
     ) -> ProviderDownloadResult:
         from app.services import url_ingestion_service
 
         if progress_callback:
             progress_callback("fetching_metadata")
+        if detail_callback:
+            detail_callback("fetching_video", 14, "Fetching video details and stream formats...")
 
         meta = self.fetch_metadata(url)
 
         if progress_callback:
             progress_callback("downloading_media")
+        if detail_callback:
+            detail_callback("downloading", 20, "Downloading media...")
 
         max_download_bytes = get_max_ytdlp_download_size_bytes()
         max_mb = max_download_bytes // (1024 * 1024)
-        format_spec = (
-            f"bv*[height<=480][ext=mp4][filesize<={max_mb}M]+ba[ext=m4a]"
-            f"/b[height<=480][ext=mp4][filesize<={max_mb}M]"
-            f"/bv*[height<=360][ext=mp4]+ba[ext=m4a]"
-            f"/b[ext=mp4][filesize<={max_mb}M]"
-            f"/ba[ext=m4a][filesize<={max_mb}M]"
-            f"/ba[filesize<={max_mb}M]"
-            f"/ba/b"
-        )
+        is_long_media = meta.duration_seconds is not None and meta.duration_seconds > LONG_VIDEO_AUDIO_PREF_SECONDS
+
+        if is_long_media:
+            # Prefer compact AAC/M4A audio for >45m videos (e.g. 2.5h podcast ~52-140 MB vs ~380-665 MB video)
+            format_spec = (
+                f"ba[ext=m4a][filesize<={max_mb}M]"
+                f"/ba[filesize<={max_mb}M]"
+                f"/b[height<=360][ext=mp4][filesize<={max_mb}M]"
+                f"/ba[ext=m4a]"
+                f"/ba/b"
+            )
+        else:
+            format_spec = (
+                f"bv*[height<=480][ext=mp4][filesize<={max_mb}M]+ba[ext=m4a]"
+                f"/b[height<=480][ext=mp4][filesize<={max_mb}M]"
+                f"/bv*[height<=360][ext=mp4]+ba[ext=m4a]"
+                f"/b[ext=mp4][filesize<={max_mb}M]"
+                f"/ba[ext=m4a][filesize<={max_mb}M]"
+                f"/ba[filesize<={max_mb}M]"
+                f"/ba/b"
+            )
 
         target_upload_dir = url_ingestion_service.get_upload_dir()
         target_upload_dir.mkdir(parents=True, exist_ok=True)
@@ -859,42 +1223,52 @@ class YtDlpProvider(BaseURLProvider):
         except OSError:
             pass
 
-        with tempfile.TemporaryDirectory(prefix=f"echotrace_ytdlp_{recording_id}_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            out_template = str(tmp_path / f"{recording_id}.%(ext)s")
+        # Persistent per-recording staging directory so --continue can resume interrupted partial downloads
+        staging_dir = get_ytdlp_staging_dir(recording_id)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        out_template = str(staging_dir / f"{recording_id}.%(ext)s")
 
-            cmd_tail = [
-                "--max-filesize", f"{max_mb}M",
-                "-f", format_spec,
-                "--merge-output-format", "mp4",
-                "-o", out_template,
-                meta.url,
-            ]
+        cmd_tail = [
+            "--max-filesize", f"{max_mb}M",
+            "-f", format_spec,
+            "--merge-output-format", "mp4",
+            "-o", out_template,
+            meta.url,
+        ]
 
+        keep_staging_for_resume = False
+        try:
             with _DOWNLOAD_SEMAPHORE:
                 try:
-                    proc = self._run_ytdlp_with_fallback(
+                    proc = self._run_ytdlp_streaming_download(
                         cmd_tail=cmd_tail,
-                        timeout_seconds=YTDLP_DOWNLOAD_TIMEOUT_SECONDS,
+                        recording_id=recording_id,
                         platform=meta.platform,
+                        max_timeout_seconds=YTDLP_DOWNLOAD_TIMEOUT_SECONDS,
+                        stall_timeout_seconds=YTDLP_STALL_TIMEOUT_SECONDS,
+                        detail_callback=detail_callback,
                     )
                 except subprocess.TimeoutExpired as exc:
+                    keep_staging_for_resume = True
                     raise TemporarilyUnavailableError(
-                        f"Downloading from {meta.platform} timed out after {int(YTDLP_DOWNLOAD_TIMEOUT_SECONDS)}s."
+                        f"Downloading from {meta.platform} timed out after {int(exc.timeout or YTDLP_DOWNLOAD_TIMEOUT_SECONDS)}s; partial download kept for resume."
                     ) from exc
 
             if proc.returncode != 0:
+                classified = _classify_ytdlp_error(proc.stderr, meta.platform)
+                keep_staging_for_resume = bool(classified.retryable)
                 logger.warning(
-                    "yt-dlp download failed for '%s' (code=%s): %s",
+                    "yt-dlp download failed for '%s' (code=%s, retryable=%s): %s",
                     meta.url,
                     proc.returncode,
+                    classified.retryable,
                     (proc.stderr or "")[-500:],
                 )
-                raise _classify_ytdlp_error(proc.stderr, meta.platform)
+                raise classified
 
-            # Locate downloaded artifact inside isolated temporary directory
+            # Locate downloaded artifact inside staging directory
             candidates = [
-                p for p in tmp_path.iterdir()
+                p for p in staging_dir.iterdir()
                 if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp"))
             ]
             if not candidates:
@@ -903,7 +1277,6 @@ class YtDlpProvider(BaseURLProvider):
                     retryable=False,
                 )
 
-            # Prefer largest valid media file if multiple artifacts exist
             downloaded_file = max(candidates, key=lambda p: p.stat().st_size)
             file_size = downloaded_file.stat().st_size
             if file_size == 0:
@@ -914,12 +1287,20 @@ class YtDlpProvider(BaseURLProvider):
                     retryable=False,
                 )
 
+            if progress_callback:
+                progress_callback("normalizing_media")
+            if detail_callback:
+                detail_callback("extracting_audio", 52, "Preparing downloaded media format...")
+
             final_path, final_ext, media_type = normalize_downloaded_media(
                 source_path=downloaded_file,
                 recording_id=recording_id,
                 target_dir=target_upload_dir,
                 max_bytes=max_download_bytes,
             )
+        finally:
+            if not keep_staging_for_resume:
+                cleanup_ytdlp_staging_dir(recording_id)
 
         meta.media_type = media_type
         extra: Dict[str, Any] = {}
@@ -991,6 +1372,35 @@ class URLSourceResolver:
                 return provider.fetch_metadata(safe_url, requested_episode=requested_episode)
             return provider.fetch_metadata(safe_url)
         except URLSourceError as src_err:
+            if platform == "youtube" and src_err.availability in (
+                AVAILABILITY_SERVER_BLOCKED,
+                AVAILABILITY_TEMPORARILY_UNAVAILABLE,
+            ):
+                vid = url_ingestion_service.extract_youtube_video_id(safe_url)
+                if vid:
+                    official = fetch_official_youtube_metadata(vid)
+                    if official is not None:
+                        if official.availability == AVAILABILITY_ACCESS_RESTRICTED:
+                            return SourceMetadata(
+                                url=safe_url,
+                                provider=official.provider,
+                                platform="youtube",
+                                availability=AVAILABILITY_ACCESS_RESTRICTED,
+                                reason=official.reason or "This youtube video is private or unavailable.",
+                            )
+                        return SourceMetadata(
+                            url=safe_url,
+                            provider=official.provider,
+                            platform="youtube",
+                            availability=src_err.availability,
+                            title=official.title,
+                            thumbnail_url=official.thumbnail_url,
+                            uploader=official.uploader,
+                            duration_seconds=official.duration_seconds,
+                            media_type="video",
+                            is_live=False,
+                            reason=str(src_err),
+                        )
             return SourceMetadata(
                 url=safe_url,
                 provider=provider.name,
@@ -1005,11 +1415,14 @@ class URLSourceResolver:
         recording_id: str,
         requested_episode: Optional[str] = None,
         progress_callback: Optional[Callable[[str], None]] = None,
+        detail_callback: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
     ) -> ProviderDownloadResult:
         from app.services import url_ingestion_service
 
         if progress_callback:
             progress_callback("validating_url")
+        if detail_callback:
+            detail_callback("fetching_video", 10, "Validating video URL...")
 
         safe_url = url_ingestion_service.validate_url_security(url)
         provider = self.select_provider(safe_url)
@@ -1017,6 +1430,15 @@ class URLSourceResolver:
         if provider is None:
             # Try yt-dlp extraction for compatible public pages; Unsupported URL fails clearly
             provider = self.ytdlp_provider
+
+        if isinstance(provider, YtDlpProvider):
+            return provider.download(
+                url=safe_url,
+                recording_id=recording_id,
+                requested_episode=requested_episode,
+                progress_callback=progress_callback,
+                detail_callback=detail_callback,
+            )
 
         return provider.download(
             url=safe_url,

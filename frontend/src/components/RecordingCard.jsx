@@ -1,5 +1,5 @@
 import React from 'react';
-import { Mic, Film, Clock, Trash2, Play, CheckCircle, Loader2, AlertCircle, Upload, RefreshCw } from 'lucide-react';
+import { Mic, Film, FileText, Clock, Trash2, Play, CheckCircle, Loader2, AlertCircle, Upload, RefreshCw } from 'lucide-react';
 
 function formatDuration(seconds) {
   if (!seconds || seconds <= 0) return null;
@@ -25,24 +25,32 @@ function formatFileSize(bytes) {
 }
 
 const STATUS_CONFIG = {
-  ready:      { label: 'Ready',      className: 'badge-ready',      Icon: CheckCircle },
+  ready:      { label: 'Completed',  className: 'badge-ready',      Icon: CheckCircle },
+  completed:  { label: 'Completed',  className: 'badge-ready',      Icon: CheckCircle },
   processing: { label: 'Processing', className: 'badge-processing', Icon: Loader2    },
   uploaded:   { label: 'Queued',     className: 'badge-uploaded',   Icon: Upload     },
   failed:     { label: 'Failed',     className: 'badge-failed',     Icon: AlertCircle},
 };
 
 export const STAGE_LABELS = {
-  queued: 'Queued…',
-  validating_url: 'Checking link…',
-  fetching_metadata: 'Reading details…',
-  downloading_media: 'Downloading…',
-  normalizing_media: 'Optimizing format…',
-  extracting_audio: 'Preparing audio…',
-  transcribing: 'Creating transcript…',
-  chunking_transcript: 'Splitting transcript…',
-  generating_embeddings: 'Preparing search…',
-  indexing: 'Finishing up…',
-  ready: 'Ready',
+  uploading: 'Uploading',
+  upload_completed: 'Upload completed',
+  queued: 'Queued',
+  validating_url: 'Fetching video',
+  fetching_metadata: 'Fetching video',
+  fetching_video: 'Fetching video',
+  downloading_media: 'Downloading',
+  downloading: 'Downloading',
+  normalizing_media: 'Extracting audio',
+  extracting_audio: 'Extracting audio',
+  transcribing: 'Transcribing',
+  chunking_transcript: 'Generating results',
+  generating_embeddings: 'Generating results',
+  indexing: 'Generating results',
+  generating_results: 'Generating results',
+  generating_transcript: 'Generating transcript',
+  ready: 'Completed',
+  completed: 'Completed',
   failed: 'Failed',
 };
 
@@ -62,12 +70,16 @@ export function StatusBadge({ status, processingStage }) {
 
 export default function RecordingCard({ recording, isActive, onSelect, onDelete, onRetry }) {
   const isVideo = recording.media_type === 'video';
+  const isTranscript = recording.media_type === 'transcript';
   const dur = formatDuration(recording.duration_seconds);
   const date = formatDate(recording.created_at);
   const size = formatFileSize(recording.file_size);
-  const canRetry = recording.status === 'failed' && Boolean(
-    recording.source_url || (recording.original_filename && /^https?:\/\//i.test(recording.original_filename))
-  );
+  const canRetry =
+    recording.status === 'failed' &&
+    recording.retryable !== false &&
+    Boolean(
+      recording.source_url || (recording.original_filename && /^https?:\/\//i.test(recording.original_filename))
+    );
 
   const handleDelete = (e) => {
     e.stopPropagation();
@@ -91,9 +103,11 @@ export default function RecordingCard({ recording, isActive, onSelect, onDelete,
     >
       <div className="recording-card-header">
         <div className="recording-card-icon">
-          {isVideo
-            ? <Film size={18} color="var(--color-text-secondary)" />
-            : <Mic  size={18} color="var(--color-text-secondary)" />}
+          {isTranscript
+            ? <FileText size={18} color="var(--color-accent-fg)" />
+            : isVideo
+              ? <Film size={18} color="var(--color-text-secondary)" />
+              : <Mic  size={18} color="var(--color-text-secondary)" />}
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <p className="recording-card-name">{recording.original_filename}</p>
@@ -101,24 +115,33 @@ export default function RecordingCard({ recording, isActive, onSelect, onDelete,
         <StatusBadge status={recording.status} processingStage={recording.processing_stage} />
       </div>
 
-      {recording.status === 'processing' && typeof recording.progress_percent === 'number' && (
-        <div
-          style={{
-            width: '100%',
-            height: 4,
-            borderRadius: 999,
-            background: 'var(--color-border-subtle)',
-            overflow: 'hidden',
-          }}
-        >
-          <div
-            style={{
-              width: `${Math.max(4, Math.min(100, recording.progress_percent))}%`,
-              height: '100%',
-              background: 'var(--color-accent)',
-              transition: 'width 250ms ease',
-            }}
-          />
+      {recording.status === 'processing' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {recording.stage_detail && (
+            <p className="truncate" style={{ fontSize: 11, color: 'var(--color-text-muted)' }}>
+              {recording.stage_detail}
+            </p>
+          )}
+          {typeof recording.progress_percent === 'number' && (
+            <div
+              style={{
+                width: '100%',
+                height: 4,
+                borderRadius: 999,
+                background: 'var(--color-border-subtle)',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  width: `${Math.max(4, Math.min(100, recording.progress_percent))}%`,
+                  height: '100%',
+                  background: 'var(--color-accent)',
+                  transition: 'width 250ms ease',
+                }}
+              />
+            </div>
+          )}
         </div>
       )}
 

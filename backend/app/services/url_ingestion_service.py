@@ -810,6 +810,7 @@ def ingest_from_url(
     authorized_transcript: Optional[Dict[str, Any]] = None,
     requested_episode: Optional[str] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
+    detail_callback: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
     resolver: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
@@ -829,6 +830,8 @@ def ingest_from_url(
 
     if progress_callback:
         progress_callback("validating_url")
+    if detail_callback:
+        detail_callback("fetching_video", 10, "Validating video URL...")
 
     # 1. Validate URL security
     safe_url = validate_url_security(url)
@@ -844,6 +847,8 @@ def ingest_from_url(
     if authorized_transcript is not None:
         if progress_callback:
             progress_callback("generating_embeddings")
+        if detail_callback:
+            detail_callback("generating_transcript", 90, "Generating transcript index...")
 
         ingest_kwargs: Dict[str, Any] = {
             "recording_id": rec_id,
@@ -851,6 +856,8 @@ def ingest_from_url(
         }
         if progress_callback is not None:
             ingest_kwargs["progress_callback"] = progress_callback
+        if detail_callback is not None:
+            ingest_kwargs["detail_callback"] = detail_callback
 
         result = ingest_recording(**ingest_kwargs)
         result["source_category"] = category if category != "podcast_rss" else "podcast"
@@ -872,21 +879,27 @@ def ingest_from_url(
     # Provider Resolution & Media Retrieval
     # ---------------------------------------------------------
     active_resolver = resolver or URLSourceResolver()
-    dl_outcome = active_resolver.resolve_and_download(
-        url=safe_url,
-        recording_id=rec_id,
-        requested_episode=requested_episode,
-        progress_callback=progress_callback,
-    )
+    dl_kwargs: Dict[str, Any] = {
+        "url": safe_url,
+        "recording_id": rec_id,
+        "requested_episode": requested_episode,
+        "progress_callback": progress_callback,
+    }
+    if detail_callback is not None:
+        dl_kwargs["detail_callback"] = detail_callback
+    dl_outcome = active_resolver.resolve_and_download(**dl_kwargs)
 
     downloaded_path = dl_outcome.file_path
     try:
         ingest_kwargs = {
             "recording_id": rec_id,
             "media_path": downloaded_path,
+            "result_stage": "generating_transcript",
         }
         if progress_callback is not None:
             ingest_kwargs["progress_callback"] = progress_callback
+        if detail_callback is not None:
+            ingest_kwargs["detail_callback"] = detail_callback
 
         result = ingest_recording(**ingest_kwargs)
         source_cat = "podcast" if dl_outcome.metadata.provider == "podcast_rss" else dl_outcome.metadata.provider

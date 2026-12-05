@@ -46,6 +46,7 @@ function AppContent() {
   const [activeRecordingId, setActiveRecordingId] = useState(null);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [uploadInitialTab, setUploadInitialTab] = useState('file');
+  const [uploadDraft, setUploadDraft] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   // Auth modal state (triggered when unauthenticated visitors click Upload / private actions)
@@ -125,8 +126,8 @@ function AppContent() {
   }, []);
 
   // Gate upload actions behind auth
-  const handleRequestUpload = useCallback((preferredTab = 'file') => {
-    const cleanTab = preferredTab === 'url' ? 'url' : 'file';
+  const handleRequestUpload = useCallback((preferredTab = 'file', draft = null) => {
+    const cleanTab = preferredTab === 'url' || preferredTab === 'transcript' ? preferredTab : 'file';
     if (!user) {
       setAuthDialog({
         open: true,
@@ -134,11 +135,14 @@ function AppContent() {
         promptMessage:
           cleanTab === 'url'
             ? 'Sign in to import a recording from a supported link.'
-            : 'Sign in to upload your audio or video files.',
+            : cleanTab === 'transcript'
+              ? 'Sign in to import a transcript into your private workspace.'
+              : 'Sign in to upload your audio or video files.',
         pendingUploadTab: cleanTab,
       });
       return;
     }
+    setUploadDraft(draft);
     setUploadInitialTab(cleanTab);
     setIsUploadOpen(true);
   }, [user]);
@@ -298,36 +302,33 @@ function AppContent() {
           onMenuClick={() => setSidebarOpen(true)}
           actions={
             user ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+              <div className="header-actions-row">
                 <span
-                  className="badge"
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    fontSize: 'var(--text-xs)',
-                    padding: '4px 10px',
-                  }}
+                  className="badge header-user-badge"
                   title={user.email}
                 >
-                  <User size={12} /> {user.name}
+                  <User size={12} style={{ flexShrink: 0 }} />
+                  <span className="truncate">{user.name}</span>
                 </span>
                 <button className="btn btn-primary btn-sm" onClick={() => handleRequestUpload('file')} title="Upload an audio or video file or add a link">
-                  <Upload size={14} /> Add Recording
+                  <Upload size={14} />
+                  <span className="header-upload-full">Add Recording</span>
+                  <span className="header-upload-short">Add</span>
                 </button>
                 <button className="btn btn-ghost btn-sm" onClick={handleLogout} aria-label="Sign out" title="Sign out of EchoTrace">
-                  <LogOut size={14} /> Sign Out
+                  <LogOut size={14} />
+                  <span className="header-signout-label">Sign Out</span>
                 </button>
               </div>
             ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+              <div className="header-actions-row">
                 <button className="btn btn-ghost btn-sm" onClick={() => navigate('/login')}>
                   <LogIn size={14} /> Login
                 </button>
                 <button className="btn btn-secondary btn-sm" onClick={() => navigate('/signup')}>
                   <UserPlus size={14} /> Sign Up
                 </button>
-                <button className="btn btn-primary btn-sm" onClick={() => handleRequestUpload('file')} title="Sign in to add your first recording">
+                <button className="btn btn-primary btn-sm header-btn-upload-optional" onClick={() => handleRequestUpload('file')} title="Sign in to add your first recording">
                   <Upload size={14} /> Add Recording
                 </button>
               </div>
@@ -415,6 +416,7 @@ function AppContent() {
                 recordings={recordings}
                 onDeleteRecording={requestDeleteRecording}
                 onRetryRecording={handleRetryRecording}
+                onOpenTranscriptImport={(draft) => handleRequestUpload('transcript', draft)}
                 onUpdateRecording={handleUpdateRecording}
               />
             )}
@@ -466,10 +468,14 @@ function AppContent() {
       <UploadDialog
         open={Boolean(user) && isUploadOpen}
         initialTab={uploadInitialTab}
+        initialDraft={uploadDraft}
         maxUploadSizeMb={publicOverview?.public_capabilities?.max_upload_size_mb}
         maxDurationSeconds={publicOverview?.public_capabilities?.max_duration_seconds}
         maxUrlDownloadSizeMb={publicOverview?.public_capabilities?.max_url_download_size_mb}
-        onClose={() => setIsUploadOpen(false)}
+        onClose={() => {
+          setIsUploadOpen(false);
+          setUploadDraft(null);
+        }}
         onUploadSuccess={handleUploadSuccess}
       />
 

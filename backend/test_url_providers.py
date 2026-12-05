@@ -20,6 +20,7 @@ from app.main import app
 from app.services import media_service, registry_service, url_ingestion_service, url_providers
 from app.services.url_providers import (
     AVAILABILITY_ACCESS_RESTRICTED,
+    AVAILABILITY_SERVER_BLOCKED,
     AVAILABILITY_SUPPORTED,
     AVAILABILITY_TEMPORARILY_UNAVAILABLE,
     AVAILABILITY_UNSUPPORTED,
@@ -27,6 +28,7 @@ from app.services.url_providers import (
     DirectMediaProvider,
     DownloadFailedError,
     PodcastProvider,
+    ServerBlockedError,
     TemporarilyUnavailableError,
     UnsupportedSourceError,
     URLSourceResolver,
@@ -343,7 +345,7 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             with patch("app.api.media.find_recording_by_source_url", side_effect=lambda url, **kw: media_service.find_recording_by_source_url(url, **kw, db_path=self.db_path)):
                 resp = self.client.post("/media/url", json={"url": "https://example.com/lecture.mp4"})
 
-        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
         data = resp.json()
         self.assertEqual(data["recording_id"], "rec-existing-1")
         self.assertTrue(data["deduplicated"])
@@ -362,17 +364,19 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             db_path=self.db_path,
         )
 
-        with patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)):
-            with patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)):
-                with patch("app.api.media.run_url_ingestion_background") as mock_bg:
-                    resp = self.client.post("/media/rec-retry-1/retry?async_process=true")
+        with (
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.enqueue_job") as mock_enq,
+        ):
+            resp = self.client.post("/media/rec-retry-1/retry?async_process=true")
 
         self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
         self.assertEqual(resp.json()["recording_id"], "rec-retry-1")
         meta = media_service.get_recording_meta("rec-retry-1", db_path=self.db_path)
         self.assertEqual(meta["status"], "processing")
         self.assertIsNone(meta["error_message"])
-        mock_bg.assert_called_once()
+        mock_enq.assert_called_once()
 
     def test_end_to_end_url_ingestion_chromadb_playback_and_rag(self):
         """
@@ -510,39 +514,43 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
         with self.assertRaises(ValueError):
             url_ingestion_service.validate_url_security("not-a-valid-url")
 
+    @patch("app.services.url_providers.fetch_official_youtube_metadata")
     @patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u)
     @patch("subprocess.run")
-    def test_youtube_bot_check_fallback_and_meaningful_error(self, mock_run, mock_val):
-        """Cloud bot-checks retry fallback player_client; persistent block surfaces actionable non-private error."""
+    def test_youtube_bot_check_stops_without_retry_and_uses_official_preview(self, mock_run, mock_val, mock_official):
+        """Server-IP YouTube bot blocks do NOT retry yt-dlp, raise non-retryable ServerBlockedError, and still show official preview metadata."""
         provider = YtDlpProvider()
-        # Case A: default fails with bot check -> fallback android_vr,ios,tv succeeds
-        success_payload = json.dumps({
-            "id": "QlFQTil6aOk",
-            "title": "Comeback Talk",
-            "uploader": "Raj Shamani",
-            "duration": 2238.0,
-            "is_live": False,
-        })
-        mock_run.side_effect = [
-            MagicMock(returncode=1, stdout="", stderr="ERROR: [youtube] QlFQTil6aOk: Sign in to confirm you're not a bot"),
-            MagicMock(returncode=0, stdout=success_payload, stderr=""),
-        ]
-        meta = provider.fetch_metadata("https://www.youtube.com/watch?v=QlFQTil6aOk")
-        self.assertEqual(meta.title, "Comeback Talk")
-        self.assertEqual(meta.uploader, "Raj Shamani")
-        self.assertEqual(meta.duration_seconds, 2238.0)
-        self.assertEqual(mock_run.call_count, 2)
-        self.assertIn("youtube:player_client=android_vr,ios,tv", mock_run.call_args_list[1][0][0])
+        mock_run.return_value = MagicMock(
+            returncode=1,
+            stdout="",
+            stderr="ERROR: [youtube] _s_dz1Y_sAg: Sign in to confirm you're not a bot",
+        )
+        with self.assertRaises(ServerBlockedError) as err_ctx:
+            provider.fetch_metadata("https://www.youtube.com/watch?v=_s_dz1Y_sAg")
+        # Must NOT repeatedly retry blocked YouTube extraction with fake client spoofing
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertFalse(err_ctx.exception.retryable)
 
-        # Case B: both attempts fail with bot check -> surfaces helpful cloud-IP error (not 'private video')
-        mock_run.side_effect = [
-            MagicMock(returncode=1, stdout="", stderr="ERROR: [youtube] QlFQTil6aOk: Sign in to confirm you're not a bot"),
-            MagicMock(returncode=1, stdout="", stderr="ERROR: [youtube] QlFQTil6aOk: Sign in to confirm you're not a bot"),
-        ]
-        with self.assertRaises(TemporarilyUnavailableError) as err_ctx:
-            provider.fetch_metadata("https://www.youtube.com/watch?v=QlFQTil6aOk")
         sanitized = media_service.sanitize_error_message(err_ctx.exception)
-        self.assertIn("Sign in to confirm you're not a bot", sanitized)
+        self.assertIn("YouTube blocked server access", sanitized)
+        self.assertNotIn("Sign in to confirm", sanitized)
+
+        # inspect_url still enriches preview card using official YouTube metadata (oEmbed / Data API)
+        mock_official.return_value = url_providers.SourceMetadata(
+            url="https://www.youtube.com/watch?v=_s_dz1Y_sAg",
+            provider="youtube_oembed",
+            platform="youtube",
+            availability=AVAILABILITY_SUPPORTED,
+            title="I DARE YOU TO DISAPPEAR FOR 2 MONTHS! (Watch before 2027)",
+            uploader="Raj Shamani Insights",
+            thumbnail_url="https://i.ytimg.com/vi/_s_dz1Y_sAg/hqdefault.jpg",
+        )
+        preview = URLSourceResolver().inspect_url("https://www.youtube.com/watch?v=_s_dz1Y_sAg").to_preview_dict()
+        self.assertFalse(preview["supported"])
+        self.assertEqual(preview["availability"], AVAILABILITY_SERVER_BLOCKED)
+        self.assertEqual(preview["title"], "I DARE YOU TO DISAPPEAR FOR 2 MONTHS! (Watch before 2027)")
+        self.assertEqual(preview["uploader"], "Raj Shamani Insights")
+        self.assertIn("Import Transcript", preview["reason"])
 
     def test_duration_matrix_short_to_three_hours_and_exceeding(self):
         """Accepts <37m, >37m, 1h, 2h, and exact 3h (10,800s); rejects >3h (10,801s) across URL, pipeline, and audio."""
@@ -627,25 +635,25 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
         ):
             self.assertEqual(app_main.get_allowed_cors_origins(), ["https://echo-trace-liart.vercel.app"])
 
-        # Verify /media/url returns job_id, progress_percent and persists failure state cleanly
+        # Verify /media/url returns 202 Accepted immediately with job_id, progress_percent and persists status
         with (
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
             patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=QlFQTil6aOk"),
             patch("app.api.media.find_recording_by_source_url", return_value=None),
             patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
             patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
             patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
-            patch("app.api.media.run_url_ingestion_background") as mock_bg,
         ):
             post_resp = self.client.post(
                 "/media/url?async_process=true",
                 json={"url": "https://youtu.be/QlFQTil6aOk"},
             )
-            self.assertEqual(post_resp.status_code, status.HTTP_201_CREATED, msg=post_resp.text)
+            self.assertEqual(post_resp.status_code, status.HTTP_202_ACCEPTED, msg=post_resp.text)
             pdata = post_resp.json()
             self.assertEqual(pdata["job_id"], pdata["recording_id"])
             self.assertEqual(pdata["status"], "processing")
-            self.assertEqual(pdata["progress_percent"], 12)
-            mock_bg.assert_called_once()
+            self.assertEqual(pdata["processing_stage"], "queued")
+            self.assertEqual(pdata["progress_percent"], 5)
 
             # Simulate page reload polling /status after stage advances
             media_service.upsert_recording_meta(
@@ -655,7 +663,7 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             )
             status_resp = self.client.get(f"/media/{pdata['job_id']}/status")
             self.assertEqual(status_resp.status_code, status.HTTP_200_OK)
-            self.assertEqual(status_resp.json()["progress_percent"], 75)
+            self.assertEqual(status_resp.json()["progress_percent"], 72)
 
 
 if __name__ == "__main__":

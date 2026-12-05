@@ -65,6 +65,7 @@ export default function RecordingWorkspacePage({
   recordings,
   onDeleteRecording,
   onRetryRecording,
+  onOpenTranscriptImport,
   onUpdateRecording,
 }) {
   const { id } = useParams();
@@ -327,13 +328,13 @@ export default function RecordingWorkspacePage({
             <Loader2 size={16} style={{ animation: 'spin 1s linear infinite', flexShrink: 0, marginTop: 2 }} />
             <div className="alert-body" style={{ flex: 1 }}>
               <p className="alert-title" style={{ display: 'flex', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
-                <span>{STAGE_LABELS[currentRecording.processing_stage] || 'Preparing your recording'}</span>
+                <span>{STAGE_LABELS[currentRecording.processing_stage] || 'Processing'}</span>
                 {typeof currentRecording.progress_percent === 'number' && (
                   <span>{currentRecording.progress_percent}%</span>
                 )}
               </p>
               <p className="alert-message">
-                Downloading, preparing audio, and transcribing in the background. You can refresh safely anytime—playback and Q&amp;A will unlock automatically once complete.
+                {currentRecording.stage_detail || 'Running asynchronously in the background worker. You can refresh safely anytime—playback and Q&A will unlock automatically once complete.'}
               </p>
             </div>
           </div>
@@ -362,13 +363,30 @@ export default function RecordingWorkspacePage({
               <p className="alert-message">{currentRecording.error_message || 'We could not finish preparing this recording.'}</p>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
-            {(currentRecording.source_url || /^https?:\/\//i.test(currentRecording.original_filename || '')) && onRetryRecording && (
+          <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+            {currentRecording.retryable !== false &&
+              (currentRecording.source_url || /^https?:\/\//i.test(currentRecording.original_filename || '')) &&
+              onRetryRecording && (
               <button
                 className="btn btn-secondary btn-sm"
                 onClick={() => onRetryRecording(currentRecording.recording_id)}
               >
                 <RefreshCw size={12} /> Retry Import
+              </button>
+            )}
+            {(currentRecording.source_url || currentRecording.platform === 'youtube') && onOpenTranscriptImport && (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() =>
+                  onOpenTranscriptImport({
+                    sourceUrl: currentRecording.source_url || '',
+                    title: /^https?:\/\//i.test(currentRecording.original_filename || '')
+                      ? ''
+                      : currentRecording.original_filename || '',
+                  })
+                }
+              >
+                <FileText size={12} /> Import Transcript Instead
               </button>
             )}
             <button

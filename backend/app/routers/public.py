@@ -16,7 +16,9 @@ PUBLIC_PRODUCT_OVERVIEW: Dict[str, Any] = {
     "is_demo": True,
     "public_capabilities": {
         "supported_formats": ["MP4", "MOV", "MKV", "WebM", "AVI", "M4V", "MP3", "WAV", "M4A", "OGG", "FLAC", "AAC"],
-        "supported_sources": ["Direct Media Upload", "Video Links", "Podcast Feeds"],
+        "supported_sources": ["Direct Media Upload", "Video Links", "Podcast Feeds", "Transcript Import"],
+        "supported_transcript_formats": [".srt", ".vtt", ".txt", ".json"],
+        "transcript_import_supported": True,
         "pipeline_stages": 4,
         "retrieval_mode": "Timestamp-Aligned Q&A",
     },

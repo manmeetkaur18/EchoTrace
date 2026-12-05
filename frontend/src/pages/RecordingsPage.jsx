@@ -8,6 +8,7 @@ import {
   LayoutGrid,
   List as ListIcon,
   FileAudio,
+  FileText,
   Trash2,
   Play,
   Film,
@@ -96,10 +97,10 @@ export default function RecordingsPage({
     <div className="page-content" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-5)' }}>
       {/* Controls Bar: Search, Filters, Sorting, View Toggle */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
-        <div style={{ display: 'flex', gap: 'var(--space-3)', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div className="recordings-controls-row">
           {/* Search Bar */}
-          <div style={{ position: 'relative', flex: '1', minWidth: 260, maxWidth: 440 }}>
-            <Search size={15} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)' }} />
+          <div className="recordings-search-wrap">
+            <Search size={15} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--color-text-muted)', pointerEvents: 'none' }} />
             <input
               type="text"
               className="input"
@@ -111,7 +112,7 @@ export default function RecordingsPage({
             />
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+          <div className="recordings-filter-group">
             {/* Status Filter */}
             <select
               className="input"
@@ -137,6 +138,7 @@ export default function RecordingsPage({
               <option value="all">All Media</option>
               <option value="audio">Audio Only</option>
               <option value="video">Video Only</option>
+              <option value="transcript">Transcripts</option>
             </select>
 
             {/* Sort Dropdown */}
@@ -238,18 +240,7 @@ export default function RecordingsPage({
       ) : (
         /* List View */
         <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: 'minmax(200px, 2fr) 110px 100px 110px 100px',
-            padding: '10px 16px',
-            background: 'var(--color-bg-elevated)',
-            borderBottom: '1px solid var(--color-border-subtle)',
-            fontSize: 'var(--text-xs)',
-            fontWeight: 'var(--weight-semibold)',
-            color: 'var(--color-text-muted)',
-            textTransform: 'uppercase',
-            letterSpacing: '0.05em'
-          }}>
+          <div className="recordings-list-header">
             <span>Recording</span>
             <span>Status</span>
             <span>Duration</span>
@@ -260,21 +251,16 @@ export default function RecordingsPage({
           <div style={{ display: 'flex', flexDirection: 'column' }}>
             {filteredRecordings.map((recording, idx) => {
               const isVideo = recording.media_type === 'video';
+              const isTranscript = recording.media_type === 'transcript';
               return (
                 <div
                   key={recording.recording_id}
                   style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'minmax(200px, 2fr) 110px 100px 110px 100px',
-                    padding: '12px 16px',
-                    alignItems: 'center',
                     borderBottom: idx === filteredRecordings.length - 1 ? 'none' : '1px solid var(--color-border-subtle)',
                     background: recording.recording_id === activeRecordingId ? 'var(--color-accent-subtle)' : 'transparent',
-                    cursor: 'pointer',
-                    transition: 'background var(--transition-base)'
                   }}
                   onClick={() => handleOpen(recording)}
-                  className="card-hover"
+                  className="card-hover recordings-list-row"
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', minWidth: 0 }}>
                     <div style={{
@@ -285,10 +271,10 @@ export default function RecordingsPage({
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      color: 'var(--color-text-secondary)',
+                      color: isTranscript ? 'var(--color-accent-fg)' : 'var(--color-text-secondary)',
                       flexShrink: 0
                     }}>
-                      {isVideo ? <Film size={14} /> : <Mic size={14} />}
+                      {isTranscript ? <FileText size={14} /> : isVideo ? <Film size={14} /> : <Mic size={14} />}
                     </div>
                     <div style={{ minWidth: 0 }}>
                       <p className="truncate" style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
@@ -303,14 +289,14 @@ export default function RecordingsPage({
                   </div>
 
                   <div>
-                    <StatusBadge status={recording.status} />
+                    <StatusBadge status={recording.status} processingStage={recording.processing_stage} />
                   </div>
 
-                  <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
+                  <span className="recordings-list-duration" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
                     {formatDuration(recording.duration_seconds)}
                   </span>
 
-                  <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
+                  <span className="recordings-list-date" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
                     {formatDate(recording.created_at)}
                   </span>
 

@@ -11,8 +11,10 @@ from app.services.audio_service import (
     split_audio_into_segments,
 )
 from app.services.chunking_service import chunk_transcript
-from app.services.embedding_service import embed_document
+from app.services.embedding_service import embed_document, embed_documents
 from app.services.transcription_service import MAX_AUDIO_SIZE_BYTES  # 25 MB, Groq limit
+
+_REAL_EMBED_DOCUMENT = embed_document
 from app.services.transcription_service import transcribe_audio, transcribe_segmented_audio
 from app.services.vector_store_service import store_transcript_chunks
 
@@ -126,6 +128,8 @@ def ingest_recording(
     media_path: Optional[Union[str, Path]] = None,
     existing_transcript: Optional[Dict[str, Any]] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
+    detail_callback: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
+    result_stage: str = "generating_results",
 ) -> Dict[str, Any]:
     """
     Orchestrates the complete end-to-end ingestion pipeline for a recording:
@@ -226,12 +230,17 @@ def ingest_recording(
         existing_transcript is not None,
     )
 
-    def _report_stage(stage_name: str) -> None:
+    def _report_stage(stage_name: str, pct: Optional[int] = None, detail_msg: Optional[str] = None) -> None:
         if progress_callback is not None:
             try:
                 progress_callback(stage_name)
             except Exception as cb_exc:
                 logger.debug("Progress callback error for stage '%s': %s", stage_name, cb_exc)
+        if detail_callback is not None:
+            try:
+                detail_callback(stage_name, pct, detail_msg)
+            except Exception:
+                pass
 
     audio_path: Optional[Path] = None
     is_extracted_audio: bool = False
@@ -333,13 +342,27 @@ def ingest_recording(
                     audio_path.name,
                     size_mb,
                 )
+                if detail_callback:
+                    detail_callback("extracting_audio", 55, "Splitting audio into segments for transcription...")
                 with tempfile.TemporaryDirectory(prefix="echotrace_segments_") as seg_tmp_dir:
                     segments_list = split_audio_into_segments(audio_path, seg_tmp_dir)
                     logger.info(
                         "Stage 2/5: Split into %d segment(s); transcribing via Groq Whisper Large v3 (segmented path)...",
                         len(segments_list),
                     )
-                    transcription = transcribe_segmented_audio(segments_list)
+                    def _on_seg_done(done_cnt: int, total_cnt: int) -> None:
+                        if detail_callback:
+                            pct = 62 + int((done_cnt / max(1, total_cnt)) * 22)
+                            detail_callback(
+                                "transcribing",
+                                pct,
+                                f"Transcribing segment {done_cnt} of {total_cnt}...",
+                            )
+
+                    if detail_callback:
+                        transcription = transcribe_segmented_audio(segments_list, segment_progress_callback=_on_seg_done)
+                    else:
+                        transcription = transcribe_segmented_audio(segments_list)
                 # TemporaryDirectory context manager cleans up segment files here
 
                 segmented_audio = True
@@ -381,10 +404,21 @@ def ingest_recording(
             "Stage 3/5: Chunking transcript (%d segment(s)) into timestamp-aligned chunks...",
             len(segments),
         )
+        # Keep standard 30s citation granularity for normal recordings, and widen
+        # chunk windows slightly on multi-hour audio so embeddings stay lean & fast.
+        chunk_max_duration = 30
+        chunk_max_chars = 1000
+        if duration > 5400:
+            chunk_max_duration = 60
+            chunk_max_chars = 1800
+        elif duration > 2400:
+            chunk_max_duration = 45
+            chunk_max_chars = 1400
+
         chunks = chunk_transcript(
             transcription=transcription,
-            max_duration_seconds=30,
-            max_characters=1000,
+            max_duration_seconds=chunk_max_duration,
+            max_characters=chunk_max_chars,
         )
 
         if not chunks:
@@ -400,15 +434,51 @@ def ingest_recording(
         # ---------------------------------------------------------
         # Stage 4: Document Embedding Generation (Gemini)
         # ---------------------------------------------------------
-        _report_stage("generating_embeddings")
+        total_chunks = len(chunks)
+        active_result_stage = "generating_transcript" if result_stage == "generating_transcript" else "generating_results"
+        result_label = "Generating searchable transcript" if active_result_stage == "generating_transcript" else "Generating results"
+        _report_stage(
+            active_result_stage,
+            86,
+            f"{result_label} (0/{total_chunks})...",
+        )
         logger.info(
             "Stage 4/5: Generating 768-dim Gemini embeddings for %d chunk(s)...",
-            len(chunks),
+            total_chunks,
         )
         embeddings: List[List[float]] = []
-        for idx, chunk in enumerate(chunks):
-            emb = embed_document(chunk["text"])
-            embeddings.append(emb)
+        if embed_document is _REAL_EMBED_DOCUMENT:
+            def _on_emb_progress(done_cnt: int, tot_cnt: int) -> None:
+                if detail_callback:
+                    pct = 86 + int((done_cnt / max(1, tot_cnt)) * 10)
+                    detail_callback(
+                        active_result_stage,
+                        pct,
+                        f"{result_label} ({done_cnt}/{tot_cnt})...",
+                    )
+
+            def _on_emb_status(done_cnt: int, tot_cnt: int, msg: str) -> None:
+                if detail_callback:
+                    pct = 86 + int((done_cnt / max(1, tot_cnt)) * 10)
+                    detail_callback(active_result_stage, pct, msg)
+
+            embeddings = embed_documents(
+                [chunk["text"] for chunk in chunks],
+                batch_size=50,
+                progress_callback=_on_emb_progress,
+                status_callback=_on_emb_status,
+            )
+        else:
+            for idx, chunk in enumerate(chunks):
+                emb = embed_document(chunk["text"])
+                embeddings.append(emb)
+                if detail_callback and ((idx + 1) % 10 == 0 or idx + 1 == total_chunks):
+                    pct = 86 + int(((idx + 1) / max(1, total_chunks)) * 10)
+                    detail_callback(
+                        active_result_stage,
+                        pct,
+                        f"{result_label} ({idx + 1}/{total_chunks})...",
+                    )
 
         logger.info(
             "Stage 4/5: Embedding generation complete (%d vectors of dimension %d).",

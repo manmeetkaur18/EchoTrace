@@ -3,10 +3,11 @@ import math
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from dotenv import load_dotenv
 from fastapi import HTTPException, status
+import httpx
 from groq import (
     APIConnectionError,
     APIStatusError,
@@ -66,8 +67,11 @@ def get_groq_client() -> Groq:
             detail="Transcription service is not configured. Missing GROQ_API_KEY.",
         )
 
-    # Note: We pass api_key without ever printing or logging its value
-    return Groq(api_key=api_key.strip())
+    # Note: We pass api_key without ever printing or logging its value, with a bounded timeout
+    return Groq(
+        api_key=api_key.strip(),
+        timeout=httpx.Timeout(120.0, connect=15.0),
+    )
 
 
 def _is_valid_timestamp(value: Any) -> bool:
@@ -349,6 +353,7 @@ def transcribe_audio(audio_path: Union[str, Path]) -> Dict[str, Any]:
 
 def transcribe_segmented_audio(
     segments: List[Tuple[Path, float, float]],
+    segment_progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> Dict[str, Any]:
     """
     Transcribes a list of audio segment files and merges their results into a single,
@@ -524,6 +529,11 @@ def transcribe_segmented_audio(
             "global_end": global_end,
             "raw": raw_result,
         })
+        if segment_progress_callback is not None:
+            try:
+                segment_progress_callback(seg_idx + 1, len(segments))
+            except Exception:
+                pass
 
     # ----------------------------------------------------------------
     # 3. Timestamp translation, boundary deduplication, and merge

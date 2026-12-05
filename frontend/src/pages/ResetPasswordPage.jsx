@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Lock, Loader2, AlertCircle, CheckCircle2, ArrowLeft, ShieldCheck } from 'lucide-react';
+import { Lock, Loader2, AlertCircle, CheckCircle2, ArrowLeft, ShieldCheck, Eye, EyeOff } from 'lucide-react';
 import { verifyResetToken, resetPasswordWithToken } from '../api';
 import { useToast } from '../contexts/ToastContext';
 
@@ -16,6 +16,8 @@ export default function ResetPasswordPage({ onPasswordReset }) {
 
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
   const [resetDone, setResetDone] = useState(false);
@@ -90,28 +92,8 @@ export default function ResetPasswordPage({ onPasswordReset }) {
   };
 
   return (
-    <div
-      className="page-content"
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        minHeight: '100%',
-        padding: 'var(--space-6)',
-      }}
-    >
-      <div
-        className="card animate-fade-up"
-        style={{
-          width: '100%',
-          maxWidth: 440,
-          padding: 'var(--space-6)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 'var(--space-5)',
-        }}
-      >
+    <div className="page-content auth-page-wrap">
+      <div className="card animate-fade-up auth-page-card">
         <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
           <div
             style={{
@@ -188,19 +170,29 @@ export default function ResetPasswordPage({ onPasswordReset }) {
                     top: '50%',
                     transform: 'translateY(-50%)',
                     color: 'var(--color-text-muted)',
+                    pointerEvents: 'none',
                   }}
                 />
                 <input
                   id="reset-new-password"
-                  type="password"
+                  type={showNewPassword ? 'text' : 'password'}
                   className="input"
                   placeholder="••••••••"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   autoComplete="new-password"
-                  style={{ width: '100%', paddingLeft: 32 }}
+                  style={{ width: '100%', paddingLeft: 32, paddingRight: 40 }}
                   required
                 />
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  style={{ position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)', width: 30, height: 30 }}
+                  onClick={() => setShowNewPassword((v) => !v)}
+                  aria-label={showNewPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showNewPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
               </div>
             </div>
 
@@ -220,19 +212,29 @@ export default function ResetPasswordPage({ onPasswordReset }) {
                     top: '50%',
                     transform: 'translateY(-50%)',
                     color: 'var(--color-text-muted)',
+                    pointerEvents: 'none',
                   }}
                 />
                 <input
                   id="reset-confirm-password"
-                  type="password"
+                  type={showConfirmPassword ? 'text' : 'password'}
                   className="input"
                   placeholder="••••••••"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   autoComplete="new-password"
-                  style={{ width: '100%', paddingLeft: 32 }}
+                  style={{ width: '100%', paddingLeft: 32, paddingRight: 40 }}
                   required
                 />
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  style={{ position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)', width: 30, height: 30 }}
+                  onClick={() => setShowConfirmPassword((v) => !v)}
+                  aria-label={showConfirmPassword ? 'Hide confirmation password' : 'Show confirmation password'}
+                >
+                  {showConfirmPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
               </div>
             </div>
 
@@ -274,7 +276,7 @@ export default function ResetPasswordPage({ onPasswordReset }) {
           </form>
         )}
 
-        <div style={{ borderTop: '1px solid var(--color-border-subtle)', paddingTop: 'var(--space-3)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div className="auth-page-footer">
           <button
             type="button"
             className="btn btn-ghost btn-sm"

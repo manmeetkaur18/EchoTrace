@@ -67,19 +67,51 @@ export function setStoredAuthToken(token) {
   } catch (_) {}
 }
 
+const DEFAULT_FETCH_TIMEOUT_MS = 45000;
+
 export async function authFetch(url, options = {}) {
-  const headers = new Headers(options.headers || {});
+  const { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, signal: externalSignal, ...fetchOpts } = options;
+  const headers = new Headers(fetchOpts.headers || {});
   const token = getStoredAuthToken();
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let timeoutId = null;
+  const onExternalAbort = () => controller?.abort();
+
+  if (controller) {
+    if (externalSignal?.aborted) {
+      controller.abort();
+    } else if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+  }
+
   try {
     return await fetch(url, {
-      ...options,
+      ...fetchOpts,
       headers,
       credentials: 'include',
+      signal: controller ? controller.signal : externalSignal,
     });
   } catch (netErr) {
+    if (timedOut) {
+      const err = new Error(
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s while contacting EchoTrace. If an import was queued, check My Recordings for status.`
+      );
+      err.isTimeoutError = true;
+      err.isNetworkError = true;
+      throw err;
+    }
     console.error('Network or CORS request failed for', url, netErr);
     const err = new Error(
       'Unable to reach the EchoTrace service. Please verify the backend is running, allowed for this site (CORS), and awake if hosted on Render.'
@@ -87,6 +119,9 @@ export async function authFetch(url, options = {}) {
     err.isNetworkError = true;
     err.cause = netErr;
     throw err;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -302,15 +337,28 @@ export async function resetPasswordWithToken(token, newPassword) {
   return await res.json();
 }
 
-const CHUNKED_UPLOAD_THRESHOLD_BYTES = 20 * 1024 * 1024; // 20 MB
-const UPLOAD_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB per HTTP request (safely below proxy/CDN limits)
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 75 * 1024 * 1024; // 75 MB single-stream cutoff (under 100 MB proxy cap)
+const DEFAULT_CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB chunks reduce HTTP round-trips by 2x
+const MAX_UPLOAD_CONCURRENCY = 2; // 2 concurrent streams pipeline WAN latency without thrashing mobile/disk I/O
+
+function resolveAdaptiveUploadStrategy(fileSize) {
+  const conn = typeof navigator !== 'undefined' ? navigator.connection || navigator.mozConnection || navigator.webkitConnection : null;
+  const eff = conn?.effectiveType || '';
+  if (eff === 'slow-2g' || eff === '2g') {
+    return { chunkSizeBytes: 4 * 1024 * 1024, concurrency: 2 };
+  }
+  if (eff === '3g' || fileSize <= 96 * 1024 * 1024) {
+    return { chunkSizeBytes: 8 * 1024 * 1024, concurrency: eff === '3g' ? 2 : MAX_UPLOAD_CONCURRENCY };
+  }
+  return { chunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES, concurrency: MAX_UPLOAD_CONCURRENCY };
+}
 
 function _sendFormDataXhr({ url, formData, onProgressBytes, signal }) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
     xhr.withCredentials = true;
-    xhr.timeout = 0;
+    xhr.timeout = 120000; // 2 minute safety timeout per upload request / chunk
 
     const token = getStoredAuthToken();
     if (token) {
@@ -400,14 +448,42 @@ function _sendFormDataXhr({ url, formData, onProgressBytes, signal }) {
 }
 
 /**
- * Uploads an audio or video file with real progress updates.
- * Automatically uses 8 MB chunked uploads for files > 20 MB so multi-hundred-MB
- * long videos (e.g. 37+ mins) upload reliably across proxies/CDNs without timeouts.
+ * Uploads an audio or video file with real progress updates and concurrent chunk streaming.
+ * Files <= 24 MB stream directly in one request; larger files stream in parallel adaptive
+ * chunks (up to 3 concurrent XHRs) and immediately return once uploaded so processing
+ * runs independently in the background worker.
  */
 export async function uploadMediaFile(file, { onProgress, signal } = {}) {
   if (!file) {
     throw new Error('Please select a file to upload.');
   }
+
+  const startedAt = Date.now();
+  let highestPercent = 0;
+
+  const emitProgress = (loadedBytes, phase = 'uploading') => {
+    if (!onProgress) return;
+    const boundedLoaded = Math.max(0, Math.min(file.size, loadedBytes));
+    const elapsedSec = Math.max(0.15, (Date.now() - startedAt) / 1000);
+    const bytesPerSecond = boundedLoaded > 0 ? boundedLoaded / elapsedSec : 0;
+    const remainingBytes = Math.max(0, file.size - boundedLoaded);
+    const etaSeconds = bytesPerSecond > 0 ? remainingBytes / bytesPerSecond : null;
+    const rawPct =
+      phase === 'upload_completed'
+        ? 100
+        : file.size > 0
+          ? Math.min(99, Math.round((boundedLoaded / file.size) * 100))
+          : 0;
+    if (rawPct > highestPercent) highestPercent = rawPct;
+    onProgress({
+      loaded: phase === 'upload_completed' ? file.size : boundedLoaded,
+      total: file.size,
+      percent: phase === 'upload_completed' ? 100 : highestPercent,
+      phase,
+      bytesPerSecond,
+      etaSeconds,
+    });
+  };
 
   if (file.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES) {
     const formData = new FormData();
@@ -417,24 +493,25 @@ export async function uploadMediaFile(file, { onProgress, signal } = {}) {
       formData,
       signal,
       onProgressBytes: (loaded, total) => {
-        if (!onProgress) return;
         const effectiveTotal = total > 0 ? total : file.size;
-        const percent = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : 0;
-        onProgress({ loaded: Math.min(loaded, file.size), total: file.size, percent });
+        const scaled = effectiveTotal > 0 ? Math.round((loaded / effectiveTotal) * file.size) : loaded;
+        emitProgress(Math.min(file.size - 1, scaled), 'uploading');
       },
     });
-    onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+    emitProgress(file.size, 'upload_completed');
     return result;
   }
 
-  // Multi-part chunked upload for large files (> 20 MB)
+  const { chunkSizeBytes, concurrency } = resolveAdaptiveUploadStrategy(file.size);
+
+  // Multi-part concurrent chunked upload for large files (> 24 MB)
   const initRes = await authFetch(`${API_BASE_URL}/media/upload/init`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       filename: file.name,
       file_size: file.size,
-      chunk_size: UPLOAD_CHUNK_SIZE_BYTES,
+      chunk_size: chunkSizeBytes,
     }),
     signal,
   });
@@ -451,8 +528,18 @@ export async function uploadMediaFile(file, { onProgress, signal } = {}) {
   };
 
   try {
-    let uploadedBeforeChunk = 0;
-    for (let idx = 0; idx < totalChunks; idx++) {
+    const chunkLoadedBytes = new Array(totalChunks).fill(0);
+    let nextIdx = 0;
+
+    const reportAggregate = () => {
+      let sum = 0;
+      for (let i = 0; i < totalChunks; i += 1) {
+        sum += chunkLoadedBytes[i];
+      }
+      emitProgress(sum, 'uploading');
+    };
+
+    const uploadSingleChunk = async (idx) => {
       if (signal?.aborted) {
         const abortErr = new Error('Upload cancelled.');
         abortErr.isAborted = true;
@@ -477,39 +564,53 @@ export async function uploadMediaFile(file, { onProgress, signal } = {}) {
             formData,
             signal,
             onProgressBytes: (loaded, total) => {
-              if (!onProgress) return;
-              const chunkLoaded = total > 0 ? Math.round((loaded / total) * chunkBytes) : loaded;
-              const overallLoaded = Math.min(file.size, uploadedBeforeChunk + chunkLoaded);
-              const percent = Math.min(99, Math.round((overallLoaded / file.size) * 100));
-              onProgress({ loaded: overallLoaded, total: file.size, percent });
+              const partLoaded = total > 0 ? Math.min(chunkBytes, Math.round((loaded / total) * chunkBytes)) : Math.min(chunkBytes, loaded);
+              chunkLoadedBytes[idx] = Math.max(chunkLoadedBytes[idx], partLoaded);
+              reportAggregate();
             },
           });
-          break;
+          chunkLoadedBytes[idx] = chunkBytes;
+          reportAggregate();
+          return;
         } catch (chunkErr) {
           const retryable =
             !chunkErr?.isAborted &&
             (chunkErr?.isNetworkError || (chunkErr?.status >= 502 && chunkErr?.status <= 524));
           if (retryable && attempt < 2) {
             attempt += 1;
-            await new Promise((r) => setTimeout(r, 1000 * attempt));
+            chunkLoadedBytes[idx] = 0;
+            await new Promise((r) => setTimeout(r, 800 * attempt));
             continue;
           }
           throw chunkErr;
         }
       }
+    };
 
-      uploadedBeforeChunk += chunkBytes;
-      onProgress?.({
-        loaded: uploadedBeforeChunk,
-        total: file.size,
-        percent: Math.min(99, Math.round((uploadedBeforeChunk / file.size) * 100)),
-      });
-    }
+    const workerCount = Math.min(concurrency, totalChunks);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (signal?.aborted) {
+          const abortErr = new Error('Upload cancelled.');
+          abortErr.isAborted = true;
+          throw abortErr;
+        }
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= totalChunks) return;
+        await uploadSingleChunk(idx);
+      }
+    });
+
+    await Promise.all(workers);
+
+    emitProgress(file.size, 'finalizing');
 
     const completeRes = await authFetch(`${API_BASE_URL}/media/upload/complete?async_process=true`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ upload_id: uploadId }),
+      timeoutMs: 120000,
       signal,
     });
     if (!completeRes.ok) {
@@ -517,7 +618,7 @@ export async function uploadMediaFile(file, { onProgress, signal } = {}) {
     }
 
     const finalPayload = await completeRes.json();
-    onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+    emitProgress(file.size, 'upload_completed');
     return finalPayload;
   } catch (err) {
     cleanupRemoteChunks();
@@ -535,9 +636,13 @@ export async function previewMediaUrl(url, requestedEpisode = null) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, requested_episode: requestedEpisode }),
+      timeoutMs: 35000,
     });
   } catch (netErr) {
     console.error('URL preview fetch failed:', netErr);
+    if (netErr?.isTimeoutError) {
+      throw new Error('Metadata preview timed out. Click Import to queue background processing directly.');
+    }
     throw new Error('Connection failed while inspecting URL.');
   }
 
@@ -558,14 +663,55 @@ export async function ingestMediaUrl(url, requestedEpisode = null, force = false
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, requested_episode: requestedEpisode, force }),
+      timeoutMs: 30000,
     });
   } catch (netErr) {
     console.error('URL ingest fetch failed:', netErr);
+    if (netErr?.isTimeoutError) {
+      throw netErr;
+    }
     throw new Error('Connection failed while importing that link. Please try again.');
   }
 
   if (!res.ok) {
     throw await parseApiError(res, 'Failed to import link');
+  }
+
+  return await res.json();
+}
+
+/**
+ * Imports a timestamped or plain-text transcript (.srt, .vtt, .txt, .json, or pasted YouTube transcript),
+ * optionally linked to a source URL (such as YouTube) for title, thumbnail, and embedded playback.
+ */
+export async function importTranscript({ file = null, transcriptText = '', title = '', sourceUrl = '' }) {
+  const formData = new FormData();
+  if (file) {
+    formData.append('file', file);
+  }
+  if (transcriptText && transcriptText.trim()) {
+    formData.append('transcript_text', transcriptText.trim());
+  }
+  if (title && title.trim()) {
+    formData.append('title', title.trim());
+  }
+  if (sourceUrl && sourceUrl.trim()) {
+    formData.append('source_url', sourceUrl.trim());
+  }
+
+  let res;
+  try {
+    res = await authFetch(`${API_BASE_URL}/media/transcript?async_process=true`, {
+      method: 'POST',
+      body: formData,
+    });
+  } catch (netErr) {
+    console.error('Transcript import fetch failed:', netErr);
+    throw new Error('Connection failed while importing transcript. Please try again.');
+  }
+
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to import transcript');
   }
 
   return await res.json();

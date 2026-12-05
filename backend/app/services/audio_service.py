@@ -60,10 +60,10 @@ def _get_duration_via_ffmpeg(input_path: Path) -> float:
 # Configuration & Directory Resolution
 # ---------------------------------------------------------
 # Maximum time (in seconds) allowed for FFmpeg to extract audio before timing out
-FFMPEG_TIMEOUT_SECONDS = 900  # 15 minutes (supports up to 3-hour media)
+FFMPEG_TIMEOUT_SECONDS = 1800  # 30 minutes (supports up to 3-hour media)
 
 # Timeout for FFprobe duration queries
-FFPROBE_TIMEOUT_SECONDS = 30  # 30 seconds
+FFPROBE_TIMEOUT_SECONDS = 60  # 60 seconds
 
 # Timeout per FFmpeg segment slice extraction
 FFMPEG_SEGMENT_TIMEOUT_SECONDS = 300  # 5 minutes per segment

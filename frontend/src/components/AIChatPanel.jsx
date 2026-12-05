@@ -329,10 +329,11 @@ export default function AIChatPanel({ activeRecordingId, onSeek }) {
                   border: '1px solid var(--color-accent-border)',
                   borderRadius: 'var(--radius-lg) var(--radius-lg) var(--radius-sm) var(--radius-lg)',
                   padding: 'var(--space-2) var(--space-4)',
-                  maxWidth: '82%',
+                  maxWidth: '90%',
                   fontSize: 'var(--text-sm)',
                   color: 'var(--color-text-primary)',
                   lineHeight: 'var(--leading-relaxed)',
+                  overflowWrap: 'anywhere',
                 }}
               >
                 {turn.question}

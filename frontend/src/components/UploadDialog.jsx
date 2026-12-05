@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   FileAudio,
   FileVideo,
+  FileText,
   Globe,
   CheckCircle2,
   ShieldAlert,
@@ -14,11 +15,12 @@ import {
   RefreshCw,
   Info,
 } from 'lucide-react';
-import { uploadMediaFile, ingestMediaUrl, previewMediaUrl } from '../api';
+import { uploadMediaFile, ingestMediaUrl, previewMediaUrl, importTranscript } from '../api';
 import { useToast } from '../contexts/ToastContext';
 
 const VIDEO_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'];
 const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac'];
+const TRANSCRIPT_EXTENSIONS = ['.srt', '.vtt', '.txt', '.json'];
 const ALLOWED_EXTENSIONS = [...VIDEO_EXTENSIONS, ...AUDIO_EXTENSIONS];
 const DEFAULT_MAX_SIZE_MB = (() => {
   const envVal = Number(import.meta.env.VITE_MAX_UPLOAD_SIZE_MB);
@@ -27,7 +29,7 @@ const DEFAULT_MAX_SIZE_MB = (() => {
 const DEFAULT_MAX_URL_SIZE_MB = 600;
 const DEFAULT_MAX_DURATION_SECONDS = 10800; // 3 hours
 
-function readMediaFileDurationSeconds(file) {
+function readMediaFileDurationSeconds(file, cancelRef = null) {
   return new Promise((resolve) => {
     if (!file || typeof document === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
       resolve(null);
@@ -41,23 +43,39 @@ function readMediaFileDurationSeconds(file) {
     const finish = (val) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       URL.revokeObjectURL(objUrl);
       el.removeAttribute('src');
+      if (cancelRef) cancelRef.current = null;
       resolve(val);
     };
-    const timer = setTimeout(() => finish(null), 3500);
+    if (cancelRef) {
+      cancelRef.current = () => finish(null);
+    }
+    const timer = setTimeout(() => finish(null), 1500);
     el.preload = 'metadata';
     el.onloadedmetadata = () => {
-      clearTimeout(timer);
       const dur = el.duration;
       finish(typeof dur === 'number' && Number.isFinite(dur) && dur > 0 ? dur : null);
     };
-    el.onerror = () => {
-      clearTimeout(timer);
-      finish(null);
-    };
+    el.onerror = () => finish(null);
     el.src = objUrl;
   });
+}
+
+function formatUploadSpeed(bytesPerSec) {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+  const mbps = bytesPerSec / (1024 * 1024);
+  return mbps >= 1 ? `${mbps.toFixed(1)} MB/s` : `${(bytesPerSec / 1024).toFixed(0)} KB/s`;
+}
+
+function formatEta(seconds) {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return '';
+  const s = Math.ceil(seconds);
+  if (s < 60) return `${s}s left`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m ${rem}s left`;
 }
 
 function getFileExtension(filename) {
@@ -110,6 +128,7 @@ function formatDuration(seconds) {
 export default function UploadDialog({
   open,
   initialTab = 'file',
+  initialDraft = null,
   maxUploadSizeMb = null,
   maxDurationSeconds = null,
   maxUrlDownloadSizeMb = null,
@@ -134,7 +153,8 @@ export default function UploadDialog({
       ? `${maxDurationSec / 3600} hrs`
       : `${Math.round(maxDurationSec / 60)} mins`;
 
-  const [tab, setTab] = useState(initialTab === 'url' ? 'url' : 'file');
+  const normalizeTab = (t) => (t === 'url' || t === 'transcript' ? t : 'file');
+  const [tab, setTab] = useState(normalizeTab(initialTab));
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileError, setFileError] = useState('');
@@ -148,15 +168,30 @@ export default function UploadDialog({
   const [previewData, setPreviewData] = useState(null);
   const [isUploading, setIsUploading] = useState(false);
 
+  // Transcript import state
+  const [transcriptText, setTranscriptText] = useState('');
+  const [transcriptFile, setTranscriptFile] = useState(null);
+  const [transcriptTitle, setTranscriptTitle] = useState('');
+  const [transcriptSourceUrl, setTranscriptSourceUrl] = useState('');
+  const [transcriptError, setTranscriptError] = useState('');
+
   const fileInputRef = useRef(null);
+  const transcriptFileInputRef = useRef(null);
   const abortControllerRef = useRef(null);
+  const cancelProbeRef = useRef(null);
   const { addToast } = useToast();
 
   useEffect(() => {
     if (open) {
-      setTab(initialTab === 'url' ? 'url' : 'file');
+      setTab(normalizeTab(initialTab));
+      if (initialDraft?.sourceUrl) {
+        setTranscriptSourceUrl(initialDraft.sourceUrl);
+      }
+      if (initialDraft?.title) {
+        setTranscriptTitle(initialDraft.title);
+      }
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, initialDraft]);
 
   if (!open) return null;
 
@@ -171,7 +206,12 @@ export default function UploadDialog({
     setPreviewData(null);
     setIsPreviewing(false);
     setIsUploading(false);
-    setTab(initialTab === 'url' ? 'url' : 'file');
+    setTranscriptText('');
+    setTranscriptFile(null);
+    setTranscriptTitle('');
+    setTranscriptSourceUrl('');
+    setTranscriptError('');
+    setTab(normalizeTab(initialTab));
   };
 
   const handleClose = () => {
@@ -198,6 +238,7 @@ export default function UploadDialog({
   };
 
   const selectFile = async (file) => {
+    cancelProbeRef.current?.();
     const err = validateFile(file);
     if (err) {
       setFileError(err);
@@ -208,7 +249,7 @@ export default function UploadDialog({
     setUploadProgress(null);
     setSelectedFile(file);
 
-    const probedDuration = await readMediaFileDurationSeconds(file);
+    const probedDuration = await readMediaFileDurationSeconds(file, cancelProbeRef);
     if (probedDuration !== null && probedDuration > maxDurationSec) {
       setFileError(
         `Video duration (${formatDuration(probedDuration)}) exceeds the maximum allowed limit of ${maxDurationHoursLabel} (${maxDurationSec.toLocaleString()} seconds).`
@@ -233,17 +274,34 @@ export default function UploadDialog({
 
   const handleFileSubmit = async () => {
     if (!selectedFile || isUploading) return;
+    cancelProbeRef.current?.();
     const controller = new AbortController();
     abortControllerRef.current = controller;
     setIsUploading(true);
     setFileError('');
-    setUploadProgress({ loaded: 0, total: selectedFile.size, percent: 0 });
+    setUploadProgress({
+      loaded: 0,
+      total: selectedFile.size,
+      percent: 0,
+      phase: 'uploading',
+      bytesPerSecond: 0,
+      etaSeconds: null,
+    });
     try {
       const result = await uploadMediaFile(selectedFile, {
         signal: controller.signal,
         onProgress: (prog) => setUploadProgress(prog),
       });
-      addToast(`Upload started: ${selectedFile.name}`, 'success');
+      setUploadProgress({
+        loaded: selectedFile.size,
+        total: selectedFile.size,
+        percent: 100,
+        phase: 'upload_completed',
+        bytesPerSecond: 0,
+        etaSeconds: 0,
+      });
+      addToast(`Upload completed for ${selectedFile.name}. Background processing started.`, 'success');
+      await new Promise((r) => setTimeout(r, 450));
       reset();
       onClose();
       onUploadSuccess(result.recording_id);
@@ -322,12 +380,82 @@ export default function UploadDialog({
     }
   };
 
+  const handleTranscriptFileSelect = (file) => {
+    if (!file) return;
+    const ext = getFileExtension(file.name);
+    if (!TRANSCRIPT_EXTENSIONS.includes(ext)) {
+      setTranscriptError(`Unsupported transcript format '${ext || 'unknown'}'. Use .srt, .vtt, .txt, or .json.`);
+      setTranscriptFile(null);
+      return;
+    }
+    if (file.size === 0) {
+      setTranscriptError('The selected transcript file is empty.');
+      setTranscriptFile(null);
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setTranscriptError('Transcript file exceeds the 10 MB limit.');
+      setTranscriptFile(null);
+      return;
+    }
+    setTranscriptError('');
+    setTranscriptFile(file);
+    if (!transcriptTitle.trim()) {
+      setTranscriptTitle(file.name.replace(/\.[^.]+$/, ''));
+    }
+  };
+
+  const handleTranscriptSubmit = async () => {
+    if (isUploading) return;
+    if (!transcriptFile && !transcriptText.trim()) {
+      setTranscriptError('Paste transcript text or upload a .srt, .vtt, .txt, or .json transcript file.');
+      return;
+    }
+    if (transcriptSourceUrl.trim() && !isValidHttpUrl(transcriptSourceUrl.trim())) {
+      setTranscriptError('Please enter a valid http:// or https:// reference URL, or leave it blank.');
+      return;
+    }
+    setTranscriptError('');
+    setIsUploading(true);
+    try {
+      const result = await importTranscript({
+        file: transcriptFile,
+        transcriptText,
+        title: transcriptTitle,
+        sourceUrl: transcriptSourceUrl,
+      });
+      addToast('Transcript import started. Indexing segments in background.', 'success');
+      reset();
+      onClose();
+      onUploadSuccess(result.recording_id);
+    } catch (err) {
+      const msg = err.message || 'Transcript import failed';
+      setTranscriptError(msg);
+      addToast(msg, 'error');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const switchToTranscriptWithUrlContext = () => {
+    setTranscriptSourceUrl(urlValue.trim());
+    if (previewData?.title) {
+      setTranscriptTitle(previewData.title);
+    }
+    setTranscriptError('');
+    setTab('transcript');
+  };
+
   const quickHint = urlValue.trim() ? guessQuickHint(urlValue) : null;
   const isVideoFile =
     selectedFile &&
     (VIDEO_EXTENSIONS.includes(getFileExtension(selectedFile.name)) ||
       selectedFile.type?.startsWith('video'));
   const previewBlocked = previewData && !previewData.supported;
+  const isServerBlockedError = Boolean(
+    previewData?.availability === 'server_blocked' ||
+    (urlError && /blocked server access|confirm you're not a bot/i.test(urlError))
+  );
 
   return (
     <div
@@ -351,20 +479,30 @@ export default function UploadDialog({
         </div>
 
         {/* Tabs */}
-        <div className="tabs" style={{ padding: '0 var(--space-6)' }}>
+        <div className="tabs upload-dialog-tabs">
           <button
             className={`tab-btn ${tab === 'file' ? 'active' : ''}`}
+            aria-label="Upload File"
             onClick={() => !isUploading && !isPreviewing && setTab('file')}
           >
-            <Upload size={14} />
-            Upload File
+            <Upload size={14} style={{ flexShrink: 0 }} />
+            <span><span className="upload-tab-prefix">Upload </span>File</span>
           </button>
           <button
             className={`tab-btn ${tab === 'url' ? 'active' : ''}`}
+            aria-label="Add a Link"
             onClick={() => !isUploading && !isPreviewing && setTab('url')}
           >
-            <Link2 size={14} />
-            Add a Link
+            <Link2 size={14} style={{ flexShrink: 0 }} />
+            <span><span className="upload-tab-prefix">Add a </span>Link</span>
+          </button>
+          <button
+            className={`tab-btn ${tab === 'transcript' ? 'active' : ''}`}
+            aria-label="Import Transcript"
+            onClick={() => !isUploading && !isPreviewing && setTab('transcript')}
+          >
+            <FileText size={14} style={{ flexShrink: 0 }} />
+            <span><span className="upload-tab-prefix">Import </span>Transcript</span>
           </button>
         </div>
 
@@ -436,14 +574,16 @@ export default function UploadDialog({
                     border: '1px solid var(--color-border-subtle)',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
-                    <span>
-                      {uploadProgress.percent >= 100
-                        ? 'Upload complete — starting audio extraction & transcription…'
-                        : 'Uploading video/audio to EchoTrace…'}
+                  <div className="upload-progress-row">
+                    <span style={{ fontWeight: 'var(--weight-semibold)', color: uploadProgress.phase === 'upload_completed' ? 'var(--color-success)' : 'var(--color-text-primary)' }}>
+                      {uploadProgress.phase === 'upload_completed'
+                        ? 'Upload completed — starting audio extraction & transcription in background'
+                        : uploadProgress.phase === 'finalizing'
+                          ? 'Uploading (finalizing chunks…)'
+                          : 'Uploading'}
                     </span>
-                    <span style={{ fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
-                      {(uploadProgress.loaded / (1024 * 1024)).toFixed(1)} / {(uploadProgress.total / (1024 * 1024)).toFixed(1)} MB ({uploadProgress.percent}%)
+                    <span style={{ fontWeight: 'var(--weight-semibold)', color: 'var(--color-text-primary)', fontFamily: 'var(--font-mono)' }}>
+                      {uploadProgress.percent}%
                     </span>
                   </div>
                   <div
@@ -459,10 +599,21 @@ export default function UploadDialog({
                       style={{
                         width: `${uploadProgress.percent}%`,
                         height: '100%',
-                        background: 'var(--color-accent)',
+                        background: uploadProgress.phase === 'upload_completed' ? 'var(--color-success)' : 'var(--color-accent)',
                         transition: 'width 150ms ease',
                       }}
                     />
+                  </div>
+                  <div className="upload-progress-meta">
+                    <span>
+                      {(uploadProgress.loaded / (1024 * 1024)).toFixed(1)} / {(uploadProgress.total / (1024 * 1024)).toFixed(1)} MB
+                    </span>
+                    <span>
+                      {[
+                        formatUploadSpeed(uploadProgress.bytesPerSecond),
+                        formatEta(uploadProgress.etaSeconds),
+                      ].filter(Boolean).join(' · ')}
+                    </span>
                   </div>
                 </div>
               )}
@@ -477,9 +628,9 @@ export default function UploadDialog({
               )}
 
               {selectedFile && (
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)' }}>
+                <div className="modal-actions-row">
                   {isUploading ? (
-                    <button className="btn btn-secondary" onClick={handleCancelUpload}>
+                    <button className="btn btn-secondary" onClick={handleCancelUpload} disabled={uploadProgress?.phase === 'upload_completed'}>
                       Cancel Upload
                     </button>
                   ) : (
@@ -488,7 +639,16 @@ export default function UploadDialog({
                     </button>
                   )}
                   <button className="btn btn-primary" onClick={handleFileSubmit} disabled={isUploading}>
-                    {isUploading ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> {uploadProgress?.percent >= 100 ? 'Processing…' : `Uploading (${uploadProgress?.percent ?? 0}%)…`}</> : <><Upload size={14} /> Upload</>}
+                    {isUploading ? (
+                      <>
+                        <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                        {uploadProgress?.phase === 'upload_completed'
+                          ? 'Upload completed'
+                          : `Uploading (${uploadProgress?.percent ?? 0}%)…`}
+                      </>
+                    ) : (
+                      <><Upload size={14} /> Upload</>
+                    )}
                   </button>
                 </div>
               )}
@@ -505,7 +665,7 @@ export default function UploadDialog({
                 >
                   Video, Audio, Stream, or Podcast RSS URL
                 </label>
-                <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+                <div className="url-input-group">
                   <input
                     id="url-import-input"
                     className="input"
@@ -560,13 +720,10 @@ export default function UploadDialog({
               {/* Metadata Preview Card */}
               {previewData && (
                 <div
-                  className="card card-sm animate-fade-up"
+                  className="card card-sm animate-fade-up url-preview-card"
                   style={{
                     background: 'var(--color-bg-elevated)',
                     borderColor: previewData.supported ? 'var(--color-success-border)' : 'var(--color-warning-border)',
-                    display: 'flex',
-                    gap: 'var(--space-3)',
-                    alignItems: 'center',
                   }}
                 >
                   {previewData.thumbnail_url ? (
@@ -632,22 +789,44 @@ export default function UploadDialog({
                 </div>
               )}
 
-              {/* Error banner with retry when applicable */}
+              {/* Error banner with non-retryable / alternative actions when blocked */}
               {urlError && (
-                <div className="alert alert-danger animate-fade-up">
-                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
-                  <div className="alert-body">
-                    <p className="alert-message">{urlError}</p>
+                <div className="alert alert-danger animate-fade-up" style={{ flexDirection: 'column', gap: 'var(--space-2)' }}>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-2)', width: '100%' }}>
+                    <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <div className="alert-body" style={{ flex: 1 }}>
+                      <p className="alert-message">{urlError}</p>
+                    </div>
+                    {!isServerBlockedError && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={handlePreviewUrl}
+                        disabled={isPreviewing || isUploading}
+                        title="Retry inspection"
+                      >
+                        <RefreshCw size={12} />
+                      </button>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={handlePreviewUrl}
-                    disabled={isPreviewing || isUploading}
-                    title="Retry inspection"
-                  >
-                    <RefreshCw size={12} />
-                  </button>
+                  {isServerBlockedError && (
+                    <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap', paddingLeft: 23 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={switchToTranscriptWithUrlContext}
+                      >
+                        <FileText size={12} /> Import Transcript Instead
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setTab('file')}
+                      >
+                        <Upload size={12} /> Upload Video File
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -674,7 +853,7 @@ export default function UploadDialog({
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)' }}>
+              <div className="modal-actions-row">
                 <button className="btn btn-secondary" onClick={handleClose} disabled={isUploading || isPreviewing}>
                   Cancel
                 </button>
@@ -686,6 +865,136 @@ export default function UploadDialog({
                   {isUploading
                     ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Importing…</>
                     : <><Link2 size={14} /> Import</>}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'transcript' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+              <div className="transcript-meta-grid">
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <label htmlFor="transcript-title-input" style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-secondary)' }}>
+                    Recording Title (optional)
+                  </label>
+                  <input
+                    id="transcript-title-input"
+                    className="input"
+                    type="text"
+                    placeholder="Auto-filled from YouTube link or filename"
+                    value={transcriptTitle}
+                    onChange={e => setTranscriptTitle(e.target.value)}
+                    disabled={isUploading}
+                  />
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <label htmlFor="transcript-source-url-input" style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-secondary)' }}>
+                    YouTube / Source URL (optional)
+                  </label>
+                  <input
+                    id="transcript-source-url-input"
+                    className="input"
+                    type="url"
+                    placeholder="https://youtube.com/watch?v=..."
+                    value={transcriptSourceUrl}
+                    onChange={e => setTranscriptSourceUrl(e.target.value)}
+                    disabled={isUploading}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 'var(--space-2)' }}>
+                  <label htmlFor="transcript-text-area" style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-secondary)' }}>
+                    Paste Transcript (YouTube &ldquo;Show transcript&rdquo;, SRT, VTT, or plain text)
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => transcriptFileInputRef.current?.click()}
+                    disabled={isUploading}
+                  >
+                    <Upload size={12} /> {transcriptFile ? transcriptFile.name : 'Choose .srt/.vtt/.txt'}
+                  </button>
+                  <input
+                    ref={transcriptFileInputRef}
+                    type="file"
+                    accept=".srt,.vtt,.txt,.json,text/plain,text/vtt,application/json"
+                    style={{ display: 'none' }}
+                    disabled={isUploading}
+                    onChange={e => {
+                      const chosen = e.target.files?.[0];
+                      if (chosen) handleTranscriptFileSelect(chosen);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+                <textarea
+                  id="transcript-text-area"
+                  className="input"
+                  rows={6}
+                  placeholder={"0:00\nWelcome back to the channel.\n0:15\nHere is what we are covering today..."}
+                  value={transcriptText}
+                  onChange={e => {
+                    setTranscriptText(e.target.value);
+                    setTranscriptError('');
+                  }}
+                  disabled={isUploading || Boolean(transcriptFile)}
+                  style={{ resize: 'vertical', minHeight: 120, fontFamily: 'inherit', lineHeight: 1.45 }}
+                />
+                {transcriptFile && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
+                    <span>Selected file: <strong>{transcriptFile.name}</strong></span>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setTranscriptFile(null)} disabled={isUploading}>
+                      Clear file
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {transcriptError && (
+                <div className="alert alert-danger animate-fade-up">
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <div className="alert-body">
+                    <p className="alert-message">{transcriptError}</p>
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  padding: 'var(--space-3) var(--space-4)',
+                  borderRadius: 'var(--radius-lg)',
+                  background: 'var(--color-bg-elevated)',
+                  border: '1px solid var(--color-border-subtle)',
+                  display: 'flex',
+                  gap: 'var(--space-3)',
+                  alignItems: 'flex-start',
+                }}
+              >
+                <Info size={14} color="var(--color-text-muted)" style={{ flexShrink: 0, marginTop: 2 }} />
+                <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)', lineHeight: 'var(--leading-relaxed)' }}>
+                  <p style={{ fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)', marginBottom: 2 }}>
+                    Reliable YouTube &amp; Long-Video Alternative (up to {maxDurationHoursLabel})
+                  </p>
+                  <p>
+                    When YouTube blocks automated downloads from our cloud server IP, open the video on YouTube, click <strong>&hellip;more &rarr; Show transcript</strong>, copy-paste it here (or upload <code>.srt</code> / <code>.vtt</code>). Timestamped Q&amp;A, semantic search, and synced YouTube playback work directly.
+                  </p>
+                </div>
+              </div>
+
+              <div className="modal-actions-row">
+                <button className="btn btn-secondary" onClick={handleClose} disabled={isUploading}>
+                  Cancel
+                </button>
+                <button
+                  className="btn btn-primary"
+                  onClick={handleTranscriptSubmit}
+                  disabled={isUploading || (!transcriptFile && !transcriptText.trim())}
+                >
+                  {isUploading
+                    ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Indexing…</>
+                    : <><FileText size={14} /> Import Transcript</>}
                 </button>
               </div>
             </div>

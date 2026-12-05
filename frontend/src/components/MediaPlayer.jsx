@@ -8,6 +8,8 @@ import {
   VolumeX,
   Mic,
   Film,
+  FileText,
+  ExternalLink,
   Maximize2,
   Loader2,
 } from 'lucide-react';
@@ -39,8 +41,36 @@ function formatTime(seconds) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function extractYouTubeVideoId(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return null;
+  try {
+    const parsed = new URL(urlStr.trim());
+    let host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host.startsWith('m.') || host.startsWith('music.')) {
+      const rest = host.replace(/^(m\.|music\.)/, '');
+      if (rest === 'youtube.com') host = rest;
+    }
+    const idRe = /^[A-Za-z0-9_-]{11}$/;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (host === 'youtu.be') {
+      return parts[0] && idRe.test(parts[0]) ? parts[0] : null;
+    }
+    if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+      if (parsed.pathname === '/watch' || parsed.pathname === '/watch/') {
+        const v = parsed.searchParams.get('v');
+        return v && idRe.test(v) ? v : null;
+      }
+      if (parts.length >= 2 && ['shorts', 'embed', 'v', 'live'].includes(parts[0].toLowerCase())) {
+        return idRe.test(parts[1]) ? parts[1] : null;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
 const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, targetSeekTime }, ref) {
   const mediaRef = useRef(null);
+  const iframeRef = useRef(null);
   const progressBarRef = useRef(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
@@ -49,8 +79,10 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(1);
 
+  const isTranscript = recording?.media_type === 'transcript';
+  const ytVideoId = isTranscript ? extractYouTubeVideoId(recording?.source_url) : null;
   const isVideo = recording?.media_type === 'video';
-  const streamUrl = recording ? getMediaStreamUrl(recording.recording_id, recording.stream_token) : null;
+  const streamUrl = recording && !isTranscript ? getMediaStreamUrl(recording.recording_id, recording.stream_token) : null;
 
   const getKnownDuration = useCallback(() => {
     const mediaDuration = mediaRef.current?.duration;
@@ -69,6 +101,24 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
 
   const applyAbsoluteSeek = useCallback(
     (seconds, { autoPlay = false } = {}) => {
+      if (isTranscript) {
+        const safeSec = Math.max(0, Number(seconds) || 0);
+        setCurrentTime(safeSec);
+        onTimeUpdate?.(safeSec);
+        if (ytVideoId && iframeRef.current?.contentWindow) {
+          iframeRef.current.contentWindow.postMessage(
+            JSON.stringify({ event: 'command', func: 'seekTo', args: [safeSec, true] }),
+            '*'
+          );
+          if (autoPlay) {
+            iframeRef.current.contentWindow.postMessage(
+              JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+              '*'
+            );
+          }
+        }
+        return;
+      }
       const el = mediaRef.current;
       if (!el) return;
       const knownDuration = getKnownDuration();
@@ -83,7 +133,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
         el.play().catch(() => {});
       }
     },
-    [getKnownDuration, onTimeUpdate]
+    [getKnownDuration, isTranscript, onTimeUpdate, ytVideoId]
   );
 
   useImperativeHandle(
@@ -98,10 +148,10 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
 
   // Apply external seek
   useEffect(() => {
-    if (targetSeekTime != null && mediaRef.current) {
+    if (targetSeekTime != null && (mediaRef.current || isTranscript)) {
       applyAbsoluteSeek(targetSeekTime, { autoPlay: true });
     }
-  }, [targetSeekTime, applyAbsoluteSeek]);
+  }, [targetSeekTime, applyAbsoluteSeek, isTranscript]);
 
   // Reset on recording change
   useEffect(() => {
@@ -264,6 +314,68 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
             </p>
           </>
         )}
+      </div>
+    );
+  }
+
+  if (isTranscript) {
+    return (
+      <div className="media-player">
+        {ytVideoId ? (
+          <div className="player-video-wrap" style={{ background: '#000' }}>
+            <iframe
+              ref={iframeRef}
+              title={recording.original_filename || 'YouTube Video'}
+              src={`https://www.youtube-nocookie.com/embed/${ytVideoId}?enablejsapi=1&rel=0`}
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+              allowFullScreen
+              style={{ width: '100%', height: '100%', border: 0 }}
+            />
+          </div>
+        ) : (
+          <div
+            style={{
+              padding: 'var(--space-5)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 'var(--space-3)',
+              background: 'var(--color-bg-elevated)',
+              borderBottom: '1px solid var(--color-border-subtle)',
+            }}
+          >
+            <FileText size={22} color="var(--color-accent-fg)" />
+            <div style={{ minWidth: 0 }}>
+              <p className="truncate" style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-semibold)', color: 'var(--color-text-primary)' }}>
+                {recording.original_filename}
+              </p>
+              <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
+                Transcript-indexed recording — click any citation or timestamp to review that section.
+              </p>
+            </div>
+          </div>
+        )}
+        <div className="player-controls" style={{ paddingTop: 'var(--space-3)', paddingBottom: 'var(--space-3)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-2)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', minWidth: 0 }}>
+              <FileText size={14} color="var(--color-accent-fg)" />
+              <p className="player-title truncate">{recording.original_filename}</p>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexShrink: 0 }}>
+              <span className="badge" style={{ fontSize: '10px' }}>Transcript</span>
+              {recording.source_url && (
+                <a
+                  href={recording.source_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-ghost btn-sm"
+                  style={{ fontSize: 'var(--text-xs)', padding: '2px 8px' }}
+                >
+                  Open Source <ExternalLink size={11} />
+                </a>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
     );
   }

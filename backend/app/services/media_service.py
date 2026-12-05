@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from fastapi import HTTPException, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.services.registry_service import resolve_data_dir
 
@@ -53,11 +54,11 @@ def get_max_upload_size_bytes() -> int:
         return int(MAX_FILE_SIZE_BYTES)
     return get_max_upload_size_mb() * 1024 * 1024
 
-# Chunk size for streaming file writes (1 Megabyte at a time)
-CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MB
+# Chunk size for streaming file writes (4 Megabytes at a time keeps RAM tiny and cuts syscalls 4x)
+CHUNK_SIZE_BYTES = 4 * 1024 * 1024  # 4 MB
 
-# Default chunk size for browser multi-part chunked upload requests (8 MB stays well under Cloudflare's 100 MB / 100s edge limits)
-CHUNKED_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MB
+# Default chunk size for browser multi-part chunked upload requests (16 MB reduces round trips while staying well under Cloudflare's 100 MB limit)
+CHUNKED_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB
 
 # Base directory resolution:
 # __file__ gives us the path to this file: backend/app/services/media_service.py
@@ -112,13 +113,25 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
 
     raw_lower = raw.lower()
 
-    # 1. YouTube platform policy / bot verification / access restrictions
+    # 1. YouTube platform policy / server access block / unavailability
     if "youtube" in raw_lower and ("youtube downloading is restricted" in raw_lower or "unauthorized scraping" in raw_lower):
         return "YouTube downloading is restricted. Please save the audio/video file locally and upload it directly."
-    if "confirm you're not a bot" in raw_lower or "sign in to confirm" in raw_lower or "blocked automated access" in raw_lower:
-        return "YouTube blocked automated download from this server IP ('Sign in to confirm you're not a bot'). Try another public video or upload the file directly."
-    if "was not found or is no longer available" in raw_lower:
-        return "This video was not found, has been removed, or is unavailable."
+    if (
+        "youtube blocked server access" in raw_lower
+        or "confirm you're not a bot" in raw_lower
+        or "sign in to confirm you're not a bot" in raw_lower
+        or "sign in to confirm you’re not a bot" in raw_lower
+        or "blocked automated access" in raw_lower
+    ):
+        return (
+            "YouTube blocked server access from this cloud host. Your EchoTrace account is active — "
+            "use Import Transcript or upload the video file directly."
+        )
+    if (
+        "was not found or is no longer available" in raw_lower
+        or "is private or unavailable" in raw_lower
+    ):
+        return "This video is private or unavailable."
 
     # 2. TED Talk platform restriction
     if "ted" in raw_lower and ("restricted" in raw_lower or "licensing" in raw_lower or "terms" in raw_lower):
@@ -143,8 +156,21 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
     # 4b. DRM / Auth / Access restrictions
     if "drm" in raw_lower or "encrypted" in raw_lower:
         return "This media is DRM-protected and cannot be downloaded."
-    if any(term in raw_lower for term in ("private video", "sign in", "login required", "paywall", "members-only", "authentication required", "age-restricted", "geo-restricted", "unavailable in your country")):
-        return "Access to this media is restricted (private, login-required, paywalled, or region-blocked)."
+    if any(
+        term in raw_lower
+        for term in (
+            "is private, restricted",
+            "private video",
+            "login required",
+            "paywall",
+            "members-only",
+            "authentication required",
+            "age-restricted",
+            "geo-restricted",
+            "unavailable in your country",
+        )
+    ):
+        return "This video is private, restricted, or unavailable."
     if "temporarily unavailable" in raw_lower or "rate limit" in raw_lower or "429" in raw_lower:
         return "The remote source is temporarily unavailable or rate-limited. Please try again later."
 
@@ -167,6 +193,8 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
         return "Speech transcription failed. Please check your transcription service or try again later."
 
     # 9. Embedding / ChromaDB / Vector Store
+    if "daily quota exceeded" in raw_lower or ("gemini" in raw_lower and "quota" in raw_lower):
+        return "Gemini embedding quota exceeded. Please try again after the quota resets or check your Gemini API plan."
     if "chroma" in raw_lower or "embedding" in raw_lower or "gemini" in raw_lower or "vector" in raw_lower:
         return "Failed to generate embeddings or index recording into the vector database."
 
@@ -768,26 +796,31 @@ async def save_uploaded_media(file: UploadFile) -> Dict[str, Any]:
     total_bytes_written = 0
 
     try:
-        # Open destination file in binary write mode
-        # Python's 'with' statement guarantees buffer closure upon block exit or exception
-        with open(destination_path, "wb") as buffer:
-            while True:
-                # Read from upload stream in 1 MB chunks (never buffers whole file in RAM)
-                chunk = await file.read(CHUNK_SIZE_BYTES)
-                if not chunk:
-                    # End of file reached
-                    break
-
-                total_bytes_written += len(chunk)
-
-                # Enforce configurable upload size limit
-                if total_bytes_written > max_bytes:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail=f"File size exceeds the {max_mb} MB upload limit.",
-                    )
-
-                buffer.write(chunk)
+        # Stream straight to disk inside FastAPI's threadpool (keeps event loop responsive
+        # and cuts per-chunk coroutine switches while preserving 4 MB peak RAM and 413 checks).
+        raw_file = getattr(file, "file", None)
+        if raw_file is not None and callable(getattr(raw_file, "read", None)):
+            total_bytes_written = await run_in_threadpool(
+                _copy_sync_stream_bounded,
+                raw_file,
+                destination_path,
+                max_bytes,
+                CHUNK_SIZE_BYTES,
+                f"File size exceeds the {max_mb} MB upload limit.",
+            )
+        else:
+            with open(destination_path, "wb", buffering=CHUNK_SIZE_BYTES) as buffer:
+                while True:
+                    chunk = await file.read(CHUNK_SIZE_BYTES)
+                    if not chunk:
+                        break
+                    total_bytes_written += len(chunk)
+                    if total_bytes_written > max_bytes:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail=f"File size exceeds the {max_mb} MB upload limit.",
+                        )
+                    await run_in_threadpool(buffer.write, chunk)
 
         if total_bytes_written == 0:
             raise HTTPException(
@@ -936,6 +969,51 @@ def _load_chunk_session(user_id: str, upload_id: str) -> Tuple[Path, Dict[str, A
     return session_dir, session
 
 
+def _prune_stale_chunk_sessions(upload_root: Path, max_age_seconds: float = 6 * 3600.0) -> None:
+    """Best-effort cleanup of abandoned chunk upload sessions older than 6 hours."""
+    chunks_root = upload_root / ".chunks"
+    if not chunks_root.is_dir():
+        return
+    now = time.time()
+    try:
+        for child in chunks_root.iterdir():
+            if not child.is_dir():
+                continue
+            meta_file = child / "session.json"
+            try:
+                created_at = json.loads(meta_file.read_text(encoding="utf-8")).get("created_at", 0) if meta_file.is_file() else child.stat().st_mtime
+                if now - float(created_at) > max_age_seconds:
+                    shutil.rmtree(child, ignore_errors=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _copy_sync_stream_bounded(
+    src_stream: Any,
+    dst_path: Path,
+    max_bytes: int,
+    block_size: int,
+    limit_detail: str = "Uploaded chunk exceeds allowed chunk size.",
+) -> int:
+    """Streams an open SpooledTemporaryFile/file-like chunk straight to disk inside a worker thread."""
+    bytes_written = 0
+    with open(dst_path, "wb", buffering=block_size) as buf:
+        while True:
+            data = src_stream.read(block_size)
+            if not data:
+                break
+            bytes_written += len(data)
+            if bytes_written > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=limit_detail,
+                )
+            buf.write(data)
+    return bytes_written
+
+
 def init_chunked_upload(
     user_id: str,
     filename: str,
@@ -965,6 +1043,8 @@ def init_chunked_upload(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"File size exceeds the {max_mb} MB upload limit.",
         )
+
+    _prune_stale_chunk_sessions(get_upload_dir().resolve())
 
     resolved_chunk_size = int(chunk_size or CHUNKED_UPLOAD_CHUNK_BYTES)
     resolved_chunk_size = max(256 * 1024, min(resolved_chunk_size, 50 * 1024 * 1024))
@@ -1001,7 +1081,7 @@ async def save_upload_chunk(
     chunk_index: int,
     chunk_file: UploadFile,
 ) -> Dict[str, Any]:
-    """Stream a single upload chunk cleanly to disk without buffering in RAM."""
+    """Stream a single upload chunk cleanly to disk in threadpool without buffering in RAM."""
     session_dir, session = _load_chunk_session(user_id, upload_id)
     total_chunks = int(session["total_chunks"])
     if chunk_index < 0 or chunk_index >= total_chunks:
@@ -1016,18 +1096,29 @@ async def save_upload_chunk(
     bytes_written = 0
 
     try:
-        with open(tmp_part_path, "wb") as buf:
-            while True:
-                data = await chunk_file.read(CHUNK_SIZE_BYTES)
-                if not data:
-                    break
-                bytes_written += len(data)
-                if bytes_written > max_chunk_bytes:
-                    raise HTTPException(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail="Uploaded chunk exceeds allowed chunk size.",
-                    )
-                buf.write(data)
+        raw_file = getattr(chunk_file, "file", None)
+        if raw_file is not None and callable(getattr(raw_file, "read", None)):
+            bytes_written = await run_in_threadpool(
+                _copy_sync_stream_bounded,
+                raw_file,
+                tmp_part_path,
+                max_chunk_bytes,
+                CHUNK_SIZE_BYTES,
+            )
+        else:
+            with open(tmp_part_path, "wb", buffering=CHUNK_SIZE_BYTES) as buf:
+                while True:
+                    data = await chunk_file.read(CHUNK_SIZE_BYTES)
+                    if not data:
+                        break
+                    bytes_written += len(data)
+                    if bytes_written > max_chunk_bytes:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail="Uploaded chunk exceeds allowed chunk size.",
+                        )
+                    await run_in_threadpool(buf.write, data)
+
         if bytes_written == 0:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1058,7 +1149,7 @@ async def save_upload_chunk(
 
 
 def finalize_chunked_upload(user_id: str, upload_id: str) -> Dict[str, Any]:
-    """Assemble uploaded chunks into the final media file using minimal disk/RAM overhead."""
+    """Assemble uploaded chunks into the final media file using zero-copy chunk 0 promote + buffered C append."""
     session_dir, session = _load_chunk_session(user_id, upload_id)
     total_chunks = int(session["total_chunks"])
     part_paths: List[Path] = []
@@ -1086,25 +1177,32 @@ def finalize_chunked_upload(user_id: str, upload_id: str) -> Dict[str, Any]:
 
     max_bytes = get_max_upload_size_bytes()
     max_mb = max(1, round(max_bytes / (1024 * 1024)))
-    total_bytes_written = 0
+    append_buf_size = 8 * 1024 * 1024
 
     try:
-        with open(tmp_assembled_path, "wb") as out_buf:
-            for part_p in part_paths:
-                with open(part_p, "rb") as in_buf:
-                    while True:
-                        block = in_buf.read(CHUNK_SIZE_BYTES)
-                        if not block:
-                            break
-                        total_bytes_written += len(block)
-                        if total_bytes_written > max_bytes:
-                            raise HTTPException(
-                                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                                detail=f"File size exceeds the {max_mb} MB upload limit.",
-                            )
-                        out_buf.write(block)
-                # Remove each consumed chunk immediately to keep peak disk usage near 1x file size
-                part_p.unlink(missing_ok=True)
+        # Promote chunk 0 into place with an O(1) atomic rename (avoids copying chunk 0),
+        # then stream remaining parts sequentially using fast 8 MB C-level copyfileobj.
+        part_paths[0].replace(tmp_assembled_path)
+        total_bytes_written = tmp_assembled_path.stat().st_size
+        if total_bytes_written > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File size exceeds the {max_mb} MB upload limit.",
+            )
+
+        if len(part_paths) > 1:
+            with open(tmp_assembled_path, "ab", buffering=append_buf_size) as out_buf:
+                for part_p in part_paths[1:]:
+                    part_size = part_p.stat().st_size
+                    total_bytes_written += part_size
+                    if total_bytes_written > max_bytes:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail=f"File size exceeds the {max_mb} MB upload limit.",
+                        )
+                    with open(part_p, "rb", buffering=append_buf_size) as in_buf:
+                        shutil.copyfileobj(in_buf, out_buf, append_buf_size)
+                    part_p.unlink(missing_ok=True)
 
         if total_bytes_written == 0:
             raise HTTPException(

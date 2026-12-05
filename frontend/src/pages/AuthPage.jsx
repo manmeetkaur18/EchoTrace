@@ -16,30 +16,10 @@ export default function AuthPage({ mode = 'login', user, onAuthSuccess }) {
   }, [user, navigate, redirectAfter]);
 
   return (
-    <div
-      className="page-content"
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        minHeight: '100%',
-        padding: 'var(--space-6)',
-      }}
-    >
-      <div
-        className="card animate-fade-up"
-        style={{
-          width: '100%',
-          maxWidth: 440,
-          padding: 'var(--space-6)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 'var(--space-5)',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+    <div className="page-content auth-page-wrap">
+      <div className="card animate-fade-up auth-page-card">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', minWidth: 0 }}>
             <div
               style={{
                 width: 32,
@@ -51,11 +31,12 @@ export default function AuthPage({ mode = 'login', user, onAuthSuccess }) {
                 alignItems: 'center',
                 justifyContent: 'center',
                 color: 'var(--color-accent-fg)',
+                flexShrink: 0,
               }}
             >
               <ShieldCheck size={16} />
             </div>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <h2 style={{ fontSize: 'var(--text-lg)', fontWeight: 'var(--weight-semibold)' }}>
                 {mode === 'signup' ? 'Create your EchoTrace account' : 'Sign in to EchoTrace'}
               </h2>
@@ -76,7 +57,7 @@ export default function AuthPage({ mode = 'login', user, onAuthSuccess }) {
           }}
         />
 
-        <div style={{ borderTop: '1px solid var(--color-border-subtle)', paddingTop: 'var(--space-3)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div className="auth-page-footer">
           <button
             type="button"
             className="btn btn-ghost btn-sm"
