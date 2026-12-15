@@ -396,8 +396,8 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
     )):
         if platform == "youtube":
             return ServerBlockedError(
-                "YouTube blocked server access from this cloud host. Your EchoTrace account is active — "
-                "use Import Transcript (.srt, .vtt, or copied YouTube transcript) or upload the video file directly."
+                "YouTube restricts automated server downloads from this cloud host. Your EchoTrace account is active — "
+                "use the embedded player and Import Transcript (.srt, .vtt, or pasted text), or upload the video file directly."
             )
         return ServerBlockedError(
             f"{platform.capitalize()} blocked automated server access from this host. Upload the media file directly."
@@ -703,6 +703,92 @@ def fetch_authorized_youtube_captions(
     except Exception as exc:
         logger.warning("Authorized YouTube captions lookup failed for '%s': %s", video_id, type(exc).__name__)
         return None
+
+
+def fetch_supadata_transcript(url: str) -> Optional[Dict[str, Any]]:
+    """
+    Optional managed YouTube/web transcript API client (Supadata REST API).
+    Active ONLY when SUPADATA_API_KEY is configured in environment variables
+    (no scraping or proxy rotation inside EchoTrace; free tier is 100 requests/month).
+    Returns EchoTrace's normalized {text, segments, ...} dictionary cleanly or None if unavailable.
+    """
+    api_key = os.getenv("SUPADATA_API_KEY", "").strip()
+    if not api_key or not url:
+        return None
+
+    endpoint = f"https://api.supadata.ai/v1/transcript?url={quote(url, safe='')}&text=false"
+    try:
+        with httpx.Client(trust_env=False, timeout=20.0) as client:
+            resp = client.get(
+                endpoint,
+                headers={"x-api-key": api_key, "Accept": "application/json"},
+            )
+    except Exception as exc:
+        logger.warning("Optional Supadata transcript lookup failed (%s).", type(exc).__name__)
+        return None
+
+    if resp.status_code != 200:
+        logger.info("Optional Supadata transcript API returned HTTP %s.", resp.status_code)
+        return None
+
+    try:
+        payload = resp.json()
+    except Exception:
+        return None
+
+    raw_content = (payload or {}).get("content")
+    segments: List[Dict[str, Any]] = []
+    text_parts: List[str] = []
+
+    if isinstance(raw_content, list):
+        for idx, item in enumerate(raw_content):
+            if not isinstance(item, dict):
+                continue
+            seg_text = str(item.get("text") or "").strip()
+            if not seg_text:
+                continue
+            start_ms = float(item.get("offset") or 0.0)
+            dur_ms = float(item.get("duration") or 0.0)
+            start_sec = round(max(0.0, start_ms / 1000.0), 2)
+            end_sec = round(max(start_sec + 0.5, (start_ms + max(dur_ms, 500.0)) / 1000.0), 2)
+            segments.append(
+                {
+                    "id": len(segments),
+                    "start": start_sec,
+                    "end": end_sec,
+                    "text": seg_text,
+                }
+            )
+            text_parts.append(seg_text)
+    elif isinstance(raw_content, str) and raw_content.strip():
+        from app.services.transcript_import_service import parse_imported_transcript
+
+        return parse_imported_transcript(raw_content.strip(), filename="supadata.txt")
+
+    if not segments:
+        return None
+
+    total_duration = max(float(s["end"]) for s in segments)
+    max_duration = float(get_max_video_duration_seconds())
+    if total_duration > max_duration:
+        max_hours = max_duration / 3600.0
+        label = (
+            f"{max_hours:.0f} hours ({int(max_duration):,} seconds)"
+            if max_hours.is_integer()
+            else f"{int(max_duration // 60)} minutes"
+        )
+        raise URLSourceError(
+            f"Media duration exceeds the maximum allowed limit of {label}.",
+            availability=AVAILABILITY_UNSUPPORTED,
+            retryable=False,
+        )
+
+    return {
+        "text": " ".join(text_parts),
+        "segments": segments,
+        "language": str(payload.get("lang") or "en"),
+        "provider": "supadata",
+    }
 
 
 # ---------------------------------------------------------
@@ -1542,6 +1628,7 @@ class URLSourceResolver:
             if platform == "youtube" and src_err.availability in (
                 AVAILABILITY_SERVER_BLOCKED,
                 AVAILABILITY_TEMPORARILY_UNAVAILABLE,
+                AVAILABILITY_DOWNLOAD_FAILED,
             ):
                 vid = url_ingestion_service.extract_youtube_video_id(safe_url)
                 if vid:
@@ -1554,6 +1641,21 @@ class URLSourceResolver:
                                 platform="youtube",
                                 availability=AVAILABILITY_ACCESS_RESTRICTED,
                                 reason=official.reason or "This youtube video is private or unavailable.",
+                            )
+                        has_transcript_api = bool(os.getenv("SUPADATA_API_KEY", "").strip())
+                        if has_transcript_api and src_err.availability == AVAILABILITY_SERVER_BLOCKED:
+                            return SourceMetadata(
+                                url=safe_url,
+                                provider="supadata_transcript",
+                                platform="youtube",
+                                availability=AVAILABILITY_SUPPORTED,
+                                title=official.title,
+                                thumbnail_url=official.thumbnail_url,
+                                uploader=official.uploader,
+                                duration_seconds=official.duration_seconds,
+                                media_type="transcript",
+                                is_live=False,
+                                reason=None,
                             )
                         return SourceMetadata(
                             url=safe_url,

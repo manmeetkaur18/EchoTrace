@@ -227,6 +227,7 @@ def _is_recording_retryable(meta: Dict[str, Any]) -> bool:
     err_low = str(meta.get("error_message") or "").lower()
     non_retryable_terms = (
         "blocked server access",
+        "restricts automated",
         "confirm you're not a bot",
         "private or unavailable",
         "private, restricted",
@@ -362,6 +363,103 @@ def run_ingestion_background(
         )
 
 
+def handle_blocked_youtube_ingestion(recording_id: str, url: str) -> bool:
+    """
+    Handles YouTube bot/cloud-IP blocks on server-side media downloads without retrying blocked requests.
+    Checks official YouTube metadata and optional compliant transcript providers (SUPADATA_API_KEY),
+    or transitions the recording cleanly into 'waiting_for_transcript' with embedded YouTube playback.
+    """
+    from app.services.url_ingestion_service import extract_youtube_video_id
+    from app.services.url_providers import (
+        AVAILABILITY_ACCESS_RESTRICTED,
+        URLSourceError,
+        cleanup_ytdlp_staging_dir,
+        fetch_official_youtube_metadata,
+        fetch_supadata_transcript,
+    )
+
+    vid = extract_youtube_video_id(url)
+    if not vid:
+        return False
+
+    cleanup_ytdlp_staging_dir(recording_id)
+    enriched_title = None
+    enriched_thumb = None
+    enriched_dur = None
+    try:
+        official = fetch_official_youtube_metadata(vid)
+        if official:
+            if official.availability == AVAILABILITY_ACCESS_RESTRICTED:
+                upsert_recording_meta(
+                    recording_id=recording_id,
+                    status="failed",
+                    processing_stage="failed",
+                    error_message=official.reason or "This video is private or unavailable.",
+                )
+                return True
+            enriched_title = official.title or None
+            enriched_thumb = official.thumbnail_url
+            enriched_dur = official.duration_seconds
+    except Exception:
+        pass
+
+    try:
+        supadata_parsed = fetch_supadata_transcript(url)
+    except URLSourceError as src_err:
+        upsert_recording_meta(
+            recording_id=recording_id,
+            original_filename=enriched_title,
+            thumbnail_url=enriched_thumb,
+            status="failed",
+            processing_stage="failed",
+            error_message=sanitize_error_message(src_err) or str(src_err),
+        )
+        return True
+    except Exception:
+        supadata_parsed = None
+
+    if supadata_parsed:
+        segments = supadata_parsed.get("segments") or []
+        derived_dur = round(max((float(s["end"]) for s in segments), default=0.0), 2)
+        upsert_recording_meta(
+            recording_id=recording_id,
+            original_filename=enriched_title,
+            saved_filename=f"{recording_id}.transcript",
+            media_type="transcript",
+            file_size=len((supadata_parsed.get("text") or "").encode("utf-8", errors="ignore")),
+            status="processing",
+            processing_stage="transcript_available",
+            duration_seconds=derived_dur or enriched_dur,
+            thumbnail_url=enriched_thumb,
+            source_url=url,
+            platform="youtube",
+            clear_error=True,
+        )
+        run_transcript_ingestion_background(
+            recording_id=recording_id,
+            parsed_transcript=supadata_parsed,
+            raise_on_error=True,
+        )
+        return True
+
+    upsert_recording_meta(
+        recording_id=recording_id,
+        original_filename=enriched_title,
+        media_type="youtube",
+        duration_seconds=enriched_dur,
+        thumbnail_url=enriched_thumb,
+        source_url=url,
+        platform="youtube",
+        status="waiting_for_transcript",
+        processing_stage="waiting_for_transcript",
+        error_message=(
+            "YouTube restricts automated server downloads from this cloud host. "
+            "You can still use the embedded player and import a transcript file or upload the video directly."
+        ),
+    )
+    return True
+
+
 def run_url_ingestion_background(
     url: str,
     recording_id: str,
@@ -411,25 +509,19 @@ def run_url_ingestion_background(
         logger.error("URL ingestion failed for recording '%s': %s", recording_id, exc, exc_info=True)
         if raise_on_error:
             raise
+        from app.services.url_providers import ServerBlockedError, fetch_official_youtube_metadata
+        from app.services.url_ingestion_service import extract_youtube_video_id
+
+        if isinstance(exc, ServerBlockedError) and handle_blocked_youtube_ingestion(recording_id, url):
+            return
+
         safe_msg = sanitize_error_message(exc)
         enriched_title = None
         enriched_thumb = None
         enriched_dur = None
-        vid = None
-        is_blocked_yt = False
         try:
-            from app.services.url_ingestion_service import extract_youtube_video_id
-            from app.services.url_providers import (
-                ServerBlockedError,
-                cleanup_ytdlp_staging_dir,
-                fetch_official_youtube_metadata,
-            )
-
             vid = extract_youtube_video_id(url)
             if vid:
-                if isinstance(exc, ServerBlockedError):
-                    is_blocked_yt = True
-                    cleanup_ytdlp_staging_dir(recording_id)
                 official = fetch_official_youtube_metadata(vid)
                 if official and official.title:
                     enriched_title = official.title
@@ -437,24 +529,6 @@ def run_url_ingestion_background(
                     enriched_dur = official.duration_seconds
         except Exception:
             pass
-
-        if is_blocked_yt and vid:
-            upsert_recording_meta(
-                recording_id=recording_id,
-                original_filename=enriched_title,
-                media_type="youtube",
-                duration_seconds=enriched_dur,
-                thumbnail_url=enriched_thumb,
-                source_url=url,
-                platform="youtube",
-                status="waiting_for_transcript",
-                processing_stage="waiting_for_transcript",
-                error_message=(
-                    "YouTube restricts automated access from this server. "
-                    "You can still use the embedded player and import a transcript file or upload the video directly."
-                ),
-            )
-            return
 
         upsert_recording_meta(
             recording_id=recording_id,

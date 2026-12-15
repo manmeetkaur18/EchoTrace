@@ -532,7 +532,7 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
         self.assertFalse(err_ctx.exception.retryable)
 
         sanitized = media_service.sanitize_error_message(err_ctx.exception)
-        self.assertIn("YouTube blocked server access", sanitized)
+        self.assertIn("YouTube restricts automated", sanitized)
         self.assertNotIn("Sign in to confirm", sanitized)
 
         # inspect_url still enriches preview card using official YouTube metadata (oEmbed / Data API)
@@ -785,8 +785,67 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             self.assertEqual(meta_after["status"], "waiting_for_transcript")
             self.assertEqual(meta_after["processing_stage"], "waiting_for_transcript")
             self.assertEqual(meta_after["media_type"], "youtube")
-            self.assertIn("YouTube restricts automated access from this server", meta_after["error_message"])
+            self.assertIn("YouTube restricts automated", meta_after["error_message"])
             self.assertEqual(job_queue_service.get_job(job["job_id"])["status"], "completed")
+
+        # 1b. Optional Supadata transcript API integration when SUPADATA_API_KEY is configured
+        self.assertIsNone(url_providers.fetch_supadata_transcript("https://www.youtube.com/watch?v=v9AHBtbk-E0"))
+        supadata_resp = MagicMock(
+            status_code=200,
+            json=lambda: {
+                "lang": "en",
+                "content": [
+                    {"text": "First spoken cue from Supadata.", "offset": 0, "duration": 4500},
+                    {"text": "Second cue follows cleanly.", "offset": 4500, "duration": 3500},
+                ],
+            },
+        )
+        supa_client = MagicMock()
+        supa_client.__enter__.return_value.get.return_value = supadata_resp
+        with (
+            patch.dict("os.environ", {"SUPADATA_API_KEY": "supa-test-key"}, clear=False),
+            patch("app.services.url_providers.httpx.Client", return_value=supa_client),
+        ):
+            parsed_supa = url_providers.fetch_supadata_transcript("https://www.youtube.com/watch?v=v9AHBtbk-E0")
+        self.assertIsNotNone(parsed_supa)
+        self.assertEqual(parsed_supa["segments"][0]["start"], 0.0)
+        self.assertEqual(parsed_supa["segments"][1]["end"], 8.0)
+
+        # Blocked YouTube worker job with SUPADATA_API_KEY auto-imports transcript and becomes ready
+        supa_rec_id = "rec-yt-supa-1"
+        with (
+            patch.dict("os.environ", {"SUPADATA_API_KEY": "supa-test-key"}, clear=False),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=official_meta),
+            patch("app.services.url_providers.fetch_supadata_transcript", return_value=parsed_supa),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.run_url_ingestion_background", side_effect=ServerBlockedError("blocked")),
+            patch("app.api.media.ingest_recording", return_value={"duration_seconds": 8.0, "chunk_count": 1}),
+        ):
+            media_service.upsert_recording_meta(
+                recording_id=supa_rec_id,
+                original_filename="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+                saved_filename=f"{supa_rec_id}.mp4",
+                media_type="video",
+                status="processing",
+                processing_stage="url_validated",
+                source_url="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+                platform="youtube",
+                owner_user_id=self.test_user["id"],
+                db_path=self.db_path,
+            )
+            supa_job = job_queue_service.enqueue_job(
+                recording_id=supa_rec_id,
+                job_type="url_ingest",
+                payload={"url": "https://www.youtube.com/watch?v=v9AHBtbk-E0"},
+                user_id=self.test_user["id"],
+            )
+            claimed_supa = job_queue_service.claim_next_job("test-worker-supa")
+            worker.process_single_job(claimed_supa)
+            supa_meta = media_service.get_recording_meta(supa_rec_id, db_path=self.db_path)
+            self.assertEqual(supa_meta["status"], "ready")
+            self.assertEqual(supa_meta["media_type"], "transcript")
+            self.assertEqual(job_queue_service.get_job(supa_job["job_id"])["status"], "completed")
 
         # 2. Retry rejected cleanly on waiting_for_transcript + embed_only creates workspace + OAuth captions flow
         with (

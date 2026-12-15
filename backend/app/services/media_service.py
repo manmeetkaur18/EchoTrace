@@ -123,14 +123,15 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
         return "YouTube downloading is restricted. Please save the audio/video file locally and upload it directly."
     if (
         "youtube blocked server access" in raw_lower
+        or "youtube restricts automated server downloads" in raw_lower
         or "confirm you're not a bot" in raw_lower
         or "sign in to confirm you're not a bot" in raw_lower
         or "sign in to confirm you’re not a bot" in raw_lower
         or "blocked automated access" in raw_lower
     ):
         return (
-            "YouTube blocked server access from this server. You can still use the embedded player and "
-            "import a transcript file or upload the video directly."
+            "YouTube restricts automated server downloads from this cloud host. You can still use the embedded "
+            "player and import a transcript file or upload the video directly."
         )
     if (
         "was not found or is no longer available" in raw_lower

@@ -570,7 +570,7 @@ export default function UploadDialog({
     previewData.availability !== 'temporarily_unavailable';
   const isServerBlockedError = Boolean(
     previewData?.availability === 'server_blocked' ||
-    (urlError && /restricts automated access from this server|blocked server access|confirm you're not a bot/i.test(urlError))
+    (urlError && /restricts automated (access|server downloads)|blocked server access|confirm you're not a bot/i.test(urlError))
   );
 
   return (
@@ -892,6 +892,10 @@ export default function UploadDialog({
                         <span className="badge badge-ready" style={{ fontSize: 10 }}>
                           <CheckCircle2 size={10} /> Supported
                         </span>
+                      ) : previewData.availability === 'server_blocked' && previewData.platform === 'youtube' ? (
+                        <span className="badge badge-processing" style={{ fontSize: 10 }}>
+                          <FileText size={10} /> Embed + Transcript Mode
+                        </span>
                       ) : (
                         <span className="badge badge-failed" style={{ fontSize: 10 }}>
                           <ShieldAlert size={10} /> {previewData.availability.replace('_', ' ')}
@@ -915,9 +919,12 @@ export default function UploadDialog({
                 </div>
               )}
 
-              {/* Error banner with non-retryable / alternative actions when blocked */}
+              {/* Error / YouTube fallback notice with alternative actions */}
               {urlError && (
-                <div className="alert alert-danger animate-fade-up" style={{ flexDirection: 'column', gap: 'var(--space-2)' }}>
+                <div
+                  className={`alert ${isServerBlockedError && (quickHint === 'youtube' || previewData?.platform === 'youtube') ? 'alert-warning' : 'alert-danger'} animate-fade-up`}
+                  style={{ flexDirection: 'column', gap: 'var(--space-2)' }}
+                >
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--space-2)', width: '100%' }}>
                     <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
                     <div className="alert-body" style={{ flex: 1 }}>

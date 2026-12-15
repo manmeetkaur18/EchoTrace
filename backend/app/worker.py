@@ -39,6 +39,7 @@ def is_embedded_worker_enabled() -> bool:
 def process_single_job(job: Dict[str, Any]) -> None:
     """Executes one claimed SQLite processing job cleanly and reports durable status."""
     from app.api.media import (
+        handle_blocked_youtube_ingestion,
         run_ingestion_background,
         run_transcript_ingestion_background,
         run_url_ingestion_background,
@@ -87,35 +88,7 @@ def process_single_job(job: Dict[str, Any]) -> None:
 
         if job_type == "url_ingest" and isinstance(exc, ServerBlockedError):
             raw_url = str(payload.get("url") or "")
-            vid = extract_youtube_video_id(raw_url)
-            if vid:
-                cleanup_ytdlp_staging_dir(recording_id)
-                enriched_title = None
-                enriched_thumb = None
-                enriched_dur = None
-                try:
-                    official = fetch_official_youtube_metadata(vid)
-                    if official:
-                        enriched_title = official.title
-                        enriched_thumb = official.thumbnail_url
-                        enriched_dur = official.duration_seconds
-                except Exception:
-                    pass
-                upsert_recording_meta(
-                    recording_id=recording_id,
-                    original_filename=enriched_title,
-                    media_type="youtube",
-                    duration_seconds=enriched_dur,
-                    thumbnail_url=enriched_thumb,
-                    source_url=raw_url,
-                    platform="youtube",
-                    status="waiting_for_transcript",
-                    processing_stage="waiting_for_transcript",
-                    error_message=(
-                        "YouTube restricts automated access from this server. "
-                        "You can still use the embedded player and import a transcript file or upload the video directly."
-                    ),
-                )
+            if handle_blocked_youtube_ingestion(recording_id, raw_url):
                 complete_job(job_id)
                 return
 
