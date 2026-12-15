@@ -400,7 +400,7 @@ export default function RecordingWorkspacePage({
               <p className="alert-title">Waiting for Transcript</p>
               <p className="alert-message">
                 {currentRecording.error_message ||
-                  'YouTube restricts automated access from this server. You can still use the embedded player and import a transcript file or upload the video directly.'}
+                  'YouTube playback is available through the embedded player. Connect Google OAuth captions for videos you manage, import a transcript (.srt/.vtt/text), or upload the video directly.'}
               </p>
             </div>
           </div>

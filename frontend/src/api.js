@@ -944,3 +944,39 @@ export async function clearRecordingRAGHistory(recordingId) {
 
   return await res.json();
 }
+
+/**
+ * Checks whether backend Google OAuth 2.0 for owner-managed YouTube captions is configured/connected.
+ */
+export async function getYouTubeOAuthStatus() {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/youtube/status`);
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to inspect YouTube caption authorization status');
+  }
+  return await res.json();
+}
+
+/**
+ * Requests a Google OAuth 2.0 authorization URL (for videos the user owns/manages).
+ */
+export async function getYouTubeAuthorizeUrl(nextPath = '/settings') {
+  const params = new URLSearchParams({ next_path: nextPath });
+  const res = await authFetch(`${API_BASE_URL}/api/auth/youtube/authorize?${params.toString()}`);
+  if (!res.ok) {
+    throw await parseApiError(res, 'Google YouTube OAuth is not available');
+  }
+  return await res.json();
+}
+
+/**
+ * Disconnects stored backend Google OAuth credentials for the signed-in EchoTrace user.
+ */
+export async function disconnectYouTubeOAuth() {
+  const res = await authFetch(`${API_BASE_URL}/api/auth/youtube/disconnect`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to disconnect Google account');
+  }
+  return await res.json();
+}

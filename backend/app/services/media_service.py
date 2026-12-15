@@ -130,8 +130,9 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
         or "blocked automated access" in raw_lower
     ):
         return (
-            "YouTube restricts automated server downloads from this cloud host. You can still use the embedded "
-            "player and import a transcript file or upload the video directly."
+            "YouTube restricts automated server downloads from this cloud host. Playback uses the embedded "
+            "YouTube player; authorized captions work for videos you manage via Google OAuth, and other videos "
+            "use Import Transcript (.srt, .vtt, or pasted text) or Upload Video File."
         )
     if (
         "was not found or is no longer available" in raw_lower

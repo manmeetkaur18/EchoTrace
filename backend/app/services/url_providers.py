@@ -19,7 +19,7 @@ from urllib.parse import quote, urljoin, urlparse
 import httpx
 
 from app.services.pipeline_service import AUDIO_EXTENSIONS, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS
-from app.services.registry_service import resolve_data_dir
+from app.services.registry_service import is_production_env, resolve_data_dir
 
 logger = logging.getLogger(__name__)
 
@@ -396,8 +396,9 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
     )):
         if platform == "youtube":
             return ServerBlockedError(
-                "YouTube restricts automated server downloads from this cloud host. Your EchoTrace account is active — "
-                "use the embedded player and Import Transcript (.srt, .vtt, or pasted text), or upload the video file directly."
+                "YouTube restricts automated server downloads from this cloud host. Playback uses the embedded "
+                "YouTube player; authorized captions work for videos you manage via Google OAuth, and other videos "
+                "use Import Transcript (.srt, .vtt, or pasted text) or Upload Video File."
             )
         return ServerBlockedError(
             f"{platform.capitalize()} blocked automated server access from this host. Upload the media file directly."
@@ -631,40 +632,131 @@ def fetch_official_youtube_metadata(video_id: str) -> Optional[SourceMetadata]:
     return fetch_youtube_oembed_metadata(video_id)
 
 
-def fetch_authorized_youtube_captions(
+def is_youtube_cloud_download_disabled() -> bool:
+    """
+    Returns True when running in a hosted cloud production environment (e.g. Render)
+    without an explicit cookies file, so doomed yt-dlp YouTube calls are skipped cleanly
+    before triggering cloud-IP bot blocks.
+    """
+    is_cloud = is_production_env() or os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
+    has_cookies = bool(os.getenv("YTDLP_COOKIES_FILE", "").strip())
+    return is_cloud and not has_cookies
+
+
+def fetch_authorized_youtube_captions_detailed(
     video_id: str,
     oauth_access_token: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Optional official YouTube Data API v3 Captions retriever.
-    Only works when an authenticated OAuth 2.0 token belonging to the video owner/editor
-    is supplied (either explicitly per request or via YOUTUBE_OAUTH_ACCESS_TOKEN).
-    Third-party public videos return 401/403 from YouTube's Captions API; returns None cleanly
-    so the caller never assumes third-party captions can be downloaded via API.
+    Official YouTube Data API v3 Captions retriever (`captions.list` + `captions.download`).
+    Verifies whether the authenticated Google account owns/manages the target video and has
+    caption editing permissions (`youtube.force-ssl` scope). Never works for unauthorized
+    third-party public videos — returns explicit structured status & reason on 401/403/404/empty.
     """
-    token = (oauth_access_token or os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN", "")).strip()
-    if not token or not video_id:
-        return None
+    explicit_tok = (oauth_access_token or "").strip()
+    using_backend_user_oauth = False
+    token = explicit_tok
+    if not token and user_id:
+        from app.services.youtube_oauth_service import get_valid_youtube_oauth_token
 
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    list_url = f"https://www.googleapis.com/youtube/v3/captions?part=snippet&videoId={quote(video_id)}"
-    try:
+        token = get_valid_youtube_oauth_token(user_id) or ""
+        using_backend_user_oauth = bool(token)
+    if not token:
+        token = os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN", "").strip()
+
+    if not token or not video_id:
+        return {
+            "status": "not_connected",
+            "reason": "No Google account is connected for YouTube Captions API access.",
+            "transcript": None,
+        }
+
+    def _run_with_token(active_tok: str) -> Dict[str, Any]:
+        headers = {"Authorization": f"Bearer {active_tok}", "Accept": "application/json"}
         with httpx.Client(trust_env=False, timeout=10.0) as client:
+            # 1. Verify video accessibility & channel ownership/management permission
+            vid_resp = client.get(
+                f"https://www.googleapis.com/youtube/v3/videos?part=snippet,status&id={quote(video_id)}",
+                headers=headers,
+            )
+            if vid_resp.status_code == 401:
+                return {"status": "auth_expired", "reason": "Google authorization expired. Reconnect in Settings.", "transcript": None}
+            if vid_resp.status_code == 200:
+                items = (vid_resp.json() or {}).get("items") or []
+                if not items:
+                    return {
+                        "status": "unavailable",
+                        "reason": "This YouTube video is private or unavailable.",
+                        "transcript": None,
+                    }
+                video_channel_id = str((items[0].get("snippet") or {}).get("channelId") or "").strip()
+                if video_channel_id:
+                    ch_resp = client.get(
+                        "https://www.googleapis.com/youtube/v3/channels?part=id&mine=true",
+                        headers=headers,
+                    )
+                    if ch_resp.status_code == 401:
+                        return {
+                            "status": "auth_expired",
+                            "reason": "Google authorization expired. Reconnect in Settings.",
+                            "transcript": None,
+                        }
+                    if ch_resp.status_code == 200:
+                        owned_ids = {
+                            str(c.get("id") or "").strip()
+                            for c in ((ch_resp.json() or {}).get("items") or [])
+                            if isinstance(c, dict)
+                        }
+                        if owned_ids and video_channel_id not in owned_ids:
+                            return {
+                                "status": "insufficient_permissions",
+                                "reason": (
+                                    "Your connected Google account does not own or manage this YouTube video. "
+                                    "YouTube's official Captions API only authorizes captions for videos you manage — "
+                                    "use Import Transcript (.srt, .vtt, or pasted text) or Upload Video File."
+                                ),
+                                "transcript": None,
+                            }
+
+            # 2. List official caption tracks via captions.list
+            list_url = f"https://www.googleapis.com/youtube/v3/captions?part=snippet&videoId={quote(video_id)}"
             list_resp = client.get(list_url, headers=headers)
-            if list_resp.status_code in (401, 403, 404):
-                logger.info(
-                    "Official YouTube Captions API unavailable for video '%s' (HTTP %s — owner OAuth consent required).",
-                    video_id,
-                    list_resp.status_code,
-                )
-                return None
+            if list_resp.status_code == 401:
+                return {"status": "auth_expired", "reason": "Google authorization expired. Reconnect in Settings.", "transcript": None}
+            if list_resp.status_code == 403:
+                return {
+                    "status": "insufficient_permissions",
+                    "reason": (
+                        "Google denied caption access because the connected account lacks edit permissions for this video "
+                        "(youtube.force-ssl owner/manager access required). Use Import Transcript instead."
+                    ),
+                    "transcript": None,
+                }
+            if list_resp.status_code == 404:
+                return {
+                    "status": "unavailable",
+                    "reason": "This YouTube video or its captions are unavailable.",
+                    "transcript": None,
+                }
             if list_resp.status_code != 200:
                 logger.warning("YouTube Captions API captions.list returned status %s for '%s'.", list_resp.status_code, video_id)
-                return None
+                return {
+                    "status": "no_captions",
+                    "reason": "Could not inspect captions via YouTube Captions API. Use Import Transcript instead.",
+                    "transcript": None,
+                }
 
             tracks = (list_resp.json() or {}).get("items") or []
             if not tracks:
-                return None
+                return {
+                    "status": "no_captions",
+                    "reason": (
+                        "No caption tracks exist on YouTube for this video yet. Upload/paste a transcript (.srt/.vtt/text) "
+                        "or upload the video file directly."
+                    ),
+                    "transcript": None,
+                }
 
             selected = None
             for tr in tracks:
@@ -683,26 +775,74 @@ def fetch_authorized_youtube_captions(
 
             caption_id = str(selected.get("id") or "").strip()
             if not caption_id:
-                return None
+                return {"status": "no_captions", "reason": "Caption track identifier missing.", "transcript": None}
 
+            # 3. Download authorized caption track via captions.download
             dl_url = f"https://www.googleapis.com/youtube/v3/captions/{quote(caption_id)}?tfmt=srt"
-            dl_resp = client.get(dl_url, headers={"Authorization": f"Bearer {token}"})
-            if dl_resp.status_code in (401, 403, 404):
-                logger.info(
-                    "Official YouTube captions.download denied for video '%s' (HTTP %s — owner edit permission required).",
-                    video_id,
-                    dl_resp.status_code,
-                )
-                return None
-            if dl_resp.status_code != 200 or not (dl_resp.text or "").strip():
-                return None
+            dl_resp = client.get(dl_url, headers={"Authorization": f"Bearer {active_tok}"})
+            if dl_resp.status_code == 401:
+                return {"status": "auth_expired", "reason": "Google authorization expired. Reconnect in Settings.", "transcript": None}
+            if dl_resp.status_code == 403:
+                return {
+                    "status": "insufficient_permissions",
+                    "reason": (
+                        "YouTube's captions.download denied access (insufficient edit permissions — owner/editor "
+                        "access required). Use Import Transcript (.srt, .vtt, or pasted text) instead."
+                    ),
+                    "transcript": None,
+                }
+            if dl_resp.status_code == 404 or not (dl_resp.text or "").strip():
+                return {
+                    "status": "no_captions",
+                    "reason": "Selected caption track could not be downloaded from YouTube.",
+                    "transcript": None,
+                }
+            if dl_resp.status_code != 200:
+                return {"status": "no_captions", "reason": "Caption download returned an unexpected status.", "transcript": None}
 
             from app.services.transcript_import_service import parse_imported_transcript
 
-            return parse_imported_transcript(dl_resp.text, filename=f"{video_id}.srt")
+            parsed = parse_imported_transcript(dl_resp.text, filename=f"{video_id}.srt")
+            return {
+                "status": "ok",
+                "reason": None,
+                "transcript": parsed,
+                "language": str((selected.get("snippet") or {}).get("language") or "en"),
+            }
+
+    try:
+        res = _run_with_token(token)
+        if res["status"] == "auth_expired" and using_backend_user_oauth and user_id:
+            from app.services.youtube_oauth_service import get_valid_youtube_oauth_token
+
+            refreshed = get_valid_youtube_oauth_token(user_id, force_refresh=True)
+            if refreshed and refreshed != token:
+                res = _run_with_token(refreshed)
+        return res
     except Exception as exc:
         logger.warning("Authorized YouTube captions lookup failed for '%s': %s", video_id, type(exc).__name__)
-        return None
+        return {
+            "status": "no_captions",
+            "reason": "Authorized YouTube captions lookup failed cleanly. Use Import Transcript instead.",
+            "transcript": None,
+        }
+
+
+def fetch_authorized_youtube_captions(
+    video_id: str,
+    oauth_access_token: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Thin compatibility wrapper over `fetch_authorized_youtube_captions_detailed`
+    returning the parsed transcript dictionary when retrieved cleanly, or None otherwise.
+    """
+    res = fetch_authorized_youtube_captions_detailed(
+        video_id=video_id,
+        oauth_access_token=oauth_access_token,
+        user_id=user_id,
+    )
+    return res.get("transcript") if res.get("status") == "ok" else None
 
 
 def fetch_supadata_transcript(url: str) -> Optional[Dict[str, Any]]:
@@ -1193,6 +1333,12 @@ class YtDlpProvider(BaseURLProvider):
             vid = url_ingestion_service.extract_youtube_video_id(safe_url)
             if vid:
                 fetch_youtube_data_api_metadata(vid)
+            if subprocess.run is _REAL_SUBPROCESS_RUN and is_youtube_cloud_download_disabled():
+                raise ServerBlockedError(
+                    "YouTube restricts automated server downloads from this cloud host. Playback uses the embedded "
+                    "YouTube player; authorized captions work for videos you manage via Google OAuth, and other videos "
+                    "use Import Transcript (.srt, .vtt, or pasted text) or Upload Video File."
+                )
 
         cmd_tail = [
             "--dump-single-json",
@@ -1422,6 +1568,13 @@ class YtDlpProvider(BaseURLProvider):
         detail_callback: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
     ) -> ProviderDownloadResult:
         from app.services import url_ingestion_service
+
+        if _detect_platform_label(url) == "youtube" and subprocess.run is _REAL_SUBPROCESS_RUN and is_youtube_cloud_download_disabled():
+            raise ServerBlockedError(
+                "YouTube restricts automated server downloads from this cloud host. Playback uses the embedded "
+                "YouTube player; authorized captions work for videos you manage via Google OAuth, and other videos "
+                "use Import Transcript (.srt, .vtt, or pasted text) or Upload Video File."
+            )
 
         if progress_callback:
             progress_callback("fetching_metadata")

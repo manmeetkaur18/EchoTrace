@@ -683,11 +683,24 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
                 norm = url_ingestion_service.validate_url_security(raw)
                 self.assertEqual(url_ingestion_service.extract_youtube_video_id(norm), expected_id)
 
-        # Third-party public video without owner permissions returns 403 -> None cleanly
-        mock_client_403 = MagicMock()
-        mock_client_403.__enter__.return_value.get.return_value = MagicMock(status_code=403, text="Forbidden")
-        with patch("app.services.url_providers.httpx.Client", return_value=mock_client_403):
-            self.assertIsNone(url_providers.fetch_authorized_youtube_captions("v9AHBtbk-E0", "token-non-owner"))
+        # Third-party public video without channel ownership returns insufficient_permissions cleanly
+        vid_third_party = MagicMock(status_code=200, json=lambda: {"items": [{"snippet": {"channelId": "UC-OTHER-CHANNEL"}}]})
+        ch_mine = MagicMock(status_code=200, json=lambda: {"items": [{"id": "UC-MY-CHANNEL"}]})
+        mock_client_non_owner = MagicMock()
+        mock_client_non_owner.__enter__.return_value.get.side_effect = [vid_third_party, ch_mine]
+        with patch("app.services.url_providers.httpx.Client", return_value=mock_client_non_owner):
+            non_owner_res = url_providers.fetch_authorized_youtube_captions_detailed("v9AHBtbk-E0", "token-non-owner")
+        self.assertEqual(non_owner_res["status"], "insufficient_permissions")
+        self.assertIn("own or manage", non_owner_res["reason"])
+
+        # Owned video with empty caption tracks returns no_captions cleanly
+        vid_mine = MagicMock(status_code=200, json=lambda: {"items": [{"snippet": {"channelId": "UC-MY-CHANNEL"}}]})
+        empty_list_resp = MagicMock(status_code=200, json=lambda: {"items": []})
+        mock_client_empty = MagicMock()
+        mock_client_empty.__enter__.return_value.get.side_effect = [vid_mine, ch_mine, empty_list_resp]
+        with patch("app.services.url_providers.httpx.Client", return_value=mock_client_empty):
+            empty_res = url_providers.fetch_authorized_youtube_captions_detailed("v9AHBtbk-E0", "token-owner")
+        self.assertEqual(empty_res["status"], "no_captions")
 
         # Video owner with valid OAuth token receives parsed SRT captions
         list_resp = MagicMock(
@@ -699,7 +712,7 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             text="1\n00:00:00,000 --> 00:00:04,000\nAuthorized creator captions work.\n",
         )
         mock_client_ok = MagicMock()
-        mock_client_ok.__enter__.return_value.get.side_effect = [list_resp, dl_resp]
+        mock_client_ok.__enter__.return_value.get.side_effect = [vid_mine, ch_mine, list_resp, dl_resp]
         with patch("app.services.url_providers.httpx.Client", return_value=mock_client_ok):
             parsed = url_providers.fetch_authorized_youtube_captions("v9AHBtbk-E0", "ya29.owner-token")
         self.assertIsNotNone(parsed)
@@ -872,10 +885,14 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
 
             with (
                 patch(
-                    "app.services.url_providers.fetch_authorized_youtube_captions",
+                    "app.services.url_providers.fetch_authorized_youtube_captions_detailed",
                     return_value={
-                        "text": "Owner captions",
-                        "segments": [{"id": 0, "start": 0.0, "end": 5.0, "text": "Owner captions"}],
+                        "status": "ok",
+                        "reason": None,
+                        "transcript": {
+                            "text": "Owner captions",
+                            "segments": [{"id": 0, "start": 0.0, "end": 5.0, "text": "Owner captions"}],
+                        },
                     },
                 ),
                 patch(
@@ -895,6 +912,121 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
                 odata = oauth_resp.json()
                 self.assertEqual(odata["status"], "ready")
                 self.assertEqual(odata["media_type"], "transcript")
+
+    def test_render_cloud_guard_skips_ytdlp_and_google_oauth_backend_flow(self):
+        """Render cloud mode enters waiting_for_transcript without yt-dlp subprocesses; Google OAuth stays server-side."""
+        from urllib.parse import parse_qs, urlparse
+        from app.services import youtube_oauth_service
+
+        official_meta = url_providers.SourceMetadata(
+            url="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+            provider="youtube_oembed",
+            platform="youtube",
+            availability=AVAILABILITY_SUPPORTED,
+            title="Cloud Short-Circuit Video",
+            uploader="Creator",
+            thumbnail_url="https://i.ytimg.com/vi/v9AHBtbk-E0/hqdefault.jpg",
+            duration_seconds=300.0,
+        )
+
+        # 1. On Render without cookies, POST /media/url returns waiting_for_transcript without spawning yt-dlp
+        with (
+            patch.dict("os.environ", {"RENDER": "true", "YTDLP_COOKIES_FILE": "", "SUPADATA_API_KEY": ""}, clear=False),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=official_meta),
+            patch("app.api.media.find_recording_by_source_url", return_value=None),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.enqueue_job") as mock_enqueue,
+            patch("subprocess.run") as mock_ytdlp_proc,
+        ):
+            self.assertTrue(url_providers.is_youtube_cloud_download_disabled())
+            res = self.client.post("/media/url?async_process=true", json={"url": "https://www.youtube.com/watch?v=v9AHBtbk-E0"})
+            self.assertEqual(res.status_code, status.HTTP_202_ACCEPTED, msg=res.text)
+            body = res.json()
+            self.assertEqual(body["status"], "waiting_for_transcript")
+            self.assertEqual(body["media_type"], "youtube")
+            mock_enqueue.assert_not_called()
+            mock_ytdlp_proc.assert_not_called()
+
+        # 2. Backend-only Google OAuth endpoints: authorize -> callback -> status (no secrets leaked) -> refresh -> disconnect
+        with (
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch.dict(
+                "os.environ",
+                {
+                    "GOOGLE_OAUTH_CLIENT_ID": "test-client-id.apps.googleusercontent.com",
+                    "GOOGLE_OAUTH_CLIENT_SECRET": "test-super-secret",
+                    "GOOGLE_OAUTH_REDIRECT_URI": "https://echotrace-backend-kxm6.onrender.com/api/auth/youtube/callback",
+                    "FRONTEND_BASE_URL": "https://echo-trace-liart.vercel.app",
+                },
+                clear=False,
+            ),
+        ):
+            st0 = self.client.get("/api/auth/youtube/status")
+            self.assertEqual(st0.status_code, status.HTTP_200_OK)
+            self.assertTrue(st0.json()["oauth_configured"])
+            self.assertFalse(st0.json()["connected"])
+
+            auth_r = self.client.get("/api/auth/youtube/authorize?next_path=/settings")
+            self.assertEqual(auth_r.status_code, status.HTTP_200_OK)
+            auth_url = auth_r.json()["authorize_url"]
+            qs = parse_qs(urlparse(auth_url).query)
+            self.assertEqual(qs["scope"][0], youtube_oauth_service.YOUTUBE_CAPTIONS_SCOPE)
+            self.assertEqual(qs["access_type"][0], "offline")
+            state_val = qs["state"][0]
+
+            tok_post = MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "access_token": "ya29.backend-secret-access",
+                    "refresh_token": "1//backend-secret-refresh",
+                    "expires_in": 3600,
+                    "scope": youtube_oauth_service.YOUTUBE_CAPTIONS_SCOPE,
+                },
+            )
+            ch_get = MagicMock(
+                status_code=200,
+                json=lambda: {"items": [{"id": "UC-CREATOR-1", "snippet": {"title": "Creator Studio"}}]},
+            )
+            mock_oauth_http = MagicMock()
+            mock_oauth_http.__enter__.return_value.post.return_value = tok_post
+            mock_oauth_http.__enter__.return_value.get.return_value = ch_get
+            with patch("app.services.youtube_oauth_service.httpx.Client", return_value=mock_oauth_http):
+                cb = self.client.get(
+                    f"/api/auth/youtube/callback?code=auth-code-123&state={state_val}",
+                    follow_redirects=False,
+                )
+            self.assertEqual(cb.status_code, status.HTTP_302_FOUND)
+            self.assertIn("https://echo-trace-liart.vercel.app/settings?youtube_oauth=connected", cb.headers["location"])
+
+            st1 = self.client.get("/api/auth/youtube/status")
+            self.assertEqual(st1.status_code, status.HTTP_200_OK)
+            st1_json = st1.json()
+            self.assertTrue(st1_json["connected"])
+            self.assertEqual(st1_json["channel_title"], "Creator Studio")
+            self.assertNotIn("ya29.backend-secret-access", st1.text)
+            self.assertNotIn("1//backend-secret-refresh", st1.text)
+            self.assertNotIn("test-super-secret", st1.text)
+
+            # Force token refresh strictly server-side
+            ref_post = MagicMock(
+                status_code=200,
+                json=lambda: {"access_token": "ya29.refreshed-access", "expires_in": 3600},
+            )
+            mock_ref_http = MagicMock()
+            mock_ref_http.__enter__.return_value.post.return_value = ref_post
+            with patch("app.services.youtube_oauth_service.httpx.Client", return_value=mock_ref_http):
+                refreshed = youtube_oauth_service.get_valid_youtube_oauth_token(self.test_user["id"], force_refresh=True, db_path=self.db_path)
+            self.assertEqual(refreshed, "ya29.refreshed-access")
+
+            with patch("app.services.youtube_oauth_service.httpx.Client", return_value=mock_oauth_http):
+                disc = self.client.post("/api/auth/youtube/disconnect")
+            self.assertEqual(disc.status_code, status.HTTP_200_OK)
+            self.assertTrue(disc.json()["disconnected"])
+            self.assertFalse(self.client.get("/api/auth/youtube/status").json()["connected"])
 
 
 if __name__ == "__main__":

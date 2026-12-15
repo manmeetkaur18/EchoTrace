@@ -31,6 +31,9 @@ import {
   fetchSessionSummary,
   logoutOtherSessions,
   clearRecordingRAGHistory,
+  getYouTubeOAuthStatus,
+  getYouTubeAuthorizeUrl,
+  disconnectYouTubeOAuth,
 } from '../api';
 import {
   getThemePreference,
@@ -86,10 +89,66 @@ export default function SettingsPage({
   const [displayName, setDisplayName] = useState(user?.name || '');
   const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [profileFeedback, setProfileFeedback] = useState(null);
+  const [ytOAuthStatus, setYtOAuthStatus] = useState(null);
+  const [isLoadingYtOAuth, setIsLoadingYtOAuth] = useState(false);
 
   useEffect(() => {
     setDisplayName(user?.name || '');
   }, [user?.name]);
+
+  useEffect(() => {
+    let mounted = true;
+    const params = new URLSearchParams(window.location.search);
+    const oauthResult = params.get('youtube_oauth');
+    if (oauthResult === 'connected') {
+      const ch = params.get('channel');
+      addToast(ch ? `Connected YouTube channel: ${ch}` : 'Google account connected for YouTube captions.', 'success');
+      window.history.replaceState({}, document.title, window.location.pathname);
+    } else if (oauthResult === 'error') {
+      addToast('Google YouTube authorization did not complete. Please verify permissions and try again.', 'error');
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    setIsLoadingYtOAuth(true);
+    getYouTubeOAuthStatus()
+      .then((data) => {
+        if (mounted) setYtOAuthStatus(data);
+      })
+      .catch(() => {
+        if (mounted) setYtOAuthStatus(null);
+      })
+      .finally(() => {
+        if (mounted) setIsLoadingYtOAuth(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [addToast]);
+
+  const handleConnectYouTubeOAuth = async () => {
+    try {
+      const data = await getYouTubeAuthorizeUrl('/settings');
+      if (data?.authorize_url) {
+        window.location.href = data.authorize_url;
+      }
+    } catch (err) {
+      addToast(err.message || 'Google YouTube OAuth is not configured on this server.', 'error');
+    }
+  };
+
+  const handleDisconnectYouTubeOAuth = async () => {
+    setIsLoadingYtOAuth(true);
+    try {
+      await disconnectYouTubeOAuth();
+      const updated = await getYouTubeOAuthStatus();
+      setYtOAuthStatus(updated);
+      addToast('Disconnected Google YouTube caption access.', 'info');
+    } catch (err) {
+      addToast(err.message || 'Could not disconnect Google account.', 'error');
+    } finally {
+      setIsLoadingYtOAuth(false);
+    }
+  };
 
   // Preferences state
   const [themePref, setThemePref] = useState(getThemePreference);
@@ -401,6 +460,58 @@ export default function SettingsPage({
                   </button>
                 </div>
               </form>
+
+              <div
+                style={{
+                  marginTop: 'var(--space-3)',
+                  paddingTop: 'var(--space-4)',
+                  borderTop: '1px solid var(--color-border-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 'var(--space-2)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
+                  <div>
+                    <p style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-semibold)' }}>
+                      YouTube Captions Access (Videos You Manage)
+                    </p>
+                    <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: 2 }}>
+                      Connect Google OAuth (`youtube.force-ssl`) to import official captions automatically for YouTube videos you own or manage. Third-party videos use the embedded player + Import Transcript or Upload Video File.
+                    </p>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+                    {isLoadingYtOAuth ? (
+                      <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>Checking…</span>
+                    ) : ytOAuthStatus?.connected ? (
+                      <>
+                        <span className="badge badge-ready" style={{ fontSize: 11 }}>
+                          Connected{ytOAuthStatus.channel_title ? `: ${ytOAuthStatus.channel_title}` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={handleDisconnectYouTubeOAuth}
+                        >
+                          Disconnect
+                        </button>
+                      </>
+                    ) : ytOAuthStatus?.oauth_configured ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={handleConnectYouTubeOAuth}
+                      >
+                        <ExternalLink size={12} /> Connect Google Account
+                      </button>
+                    ) : (
+                      <span className="badge badge-default" style={{ fontSize: 11 }}>
+                        OAuth Not Configured on Server
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
             </section>
           )}
 

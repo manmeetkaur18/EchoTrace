@@ -174,7 +174,10 @@ def health_check():
         "yt_dlp_ejs_available": importlib.util.find_spec("yt_dlp_ejs") is not None,
         "js_runtime_available": bool(shutil.which("node") or shutil.which("deno")),
         "youtube_api_configured": bool(os.getenv("YOUTUBE_API_KEY", "").strip()),
-        "youtube_oauth_configured": bool(os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN", "").strip()),
+        "youtube_oauth_configured": bool(
+            (os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip() and os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip())
+            or os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN", "").strip()
+        ),
         "transcript_api_configured": bool(os.getenv("SUPADATA_API_KEY", "").strip()),
         "worker_enabled": is_embedded_worker_enabled(),
     }

@@ -16,7 +16,7 @@ import {
   Info,
   Play,
 } from 'lucide-react';
-import { uploadMediaFile, ingestMediaUrl, previewMediaUrl, importTranscript } from '../api';
+import { uploadMediaFile, ingestMediaUrl, previewMediaUrl, importTranscript, getYouTubeOAuthStatus, getYouTubeAuthorizeUrl } from '../api';
 import { useToast } from '../contexts/ToastContext';
 
 const VIDEO_EXTENSIONS = ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v'];
@@ -165,6 +165,7 @@ export default function UploadDialog({
   const [urlValue, setUrlValue] = useState('');
   const [episodeValue, setEpisodeValue] = useState('');
   const [youtubeOauthToken, setYoutubeOauthToken] = useState('');
+  const [oauthStatus, setOauthStatus] = useState(null);
   const [urlError, setUrlError] = useState('');
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [previewData, setPreviewData] = useState(null);
@@ -198,6 +199,9 @@ export default function UploadDialog({
       if (initialDraft?.title) {
         setTranscriptTitle(initialDraft.title);
       }
+      getYouTubeOAuthStatus()
+        .then((statusData) => setOauthStatus(statusData))
+        .catch(() => setOauthStatus(null));
     }
   }, [open, initialTab, initialDraft]);
 
@@ -435,7 +439,8 @@ export default function UploadDialog({
         currentPreview &&
         !currentPreview.supported &&
         currentPreview.availability !== 'temporarily_unavailable' &&
-        !oauthToken
+        !oauthToken &&
+        !oauthStatus?.connected
       ) {
         if (currentPreview.reason) {
           setUrlError(currentPreview.reason);
@@ -449,9 +454,12 @@ export default function UploadDialog({
       if (result.deduplicated) {
         addToast('This URL is already imported or processing. Opening existing recording.', 'info');
       } else if (result.status === 'waiting_for_transcript') {
-        addToast('Opened embedded YouTube workspace — import a transcript to unlock Ask AI.', 'info');
-      } else if (oauthToken || result.media_type === 'transcript') {
-        addToast('Captions retrieved via official YouTube API. Indexing transcript.', 'success');
+        addToast(
+          result.error_message || 'Opened embedded YouTube workspace — import a transcript or upload video to unlock Ask AI.',
+          'info'
+        );
+      } else if (oauthToken || oauthStatus?.connected || result.media_type === 'transcript') {
+        addToast('Authorized YouTube captions retrieved. Indexing transcript.', 'success');
       } else {
         addToast('URL import started. Downloading and transcribing in background.', 'success');
       }
@@ -568,6 +576,17 @@ export default function UploadDialog({
     previewData &&
     !previewData.supported &&
     previewData.availability !== 'temporarily_unavailable';
+  const handleConnectGoogleOAuth = async () => {
+    try {
+      const data = await getYouTubeAuthorizeUrl('/settings');
+      if (data?.authorize_url) {
+        window.location.href = data.authorize_url;
+      }
+    } catch (err) {
+      addToast(err.message || 'Google YouTube OAuth is not configured on the backend.', 'error');
+    }
+  };
+
   const isServerBlockedError = Boolean(
     previewData?.availability === 'server_blocked' ||
     (urlError && /restricts automated (access|server downloads)|blocked server access|confirm you're not a bot/i.test(urlError))
@@ -975,6 +994,7 @@ export default function UploadDialog({
 
               {(quickHint === 'youtube' || previewData?.platform === 'youtube') && (
                 <details
+                  open={Boolean(oauthStatus?.connected)}
                   style={{
                     padding: 'var(--space-2) var(--space-3)',
                     borderRadius: 'var(--radius-md)',
@@ -985,17 +1005,39 @@ export default function UploadDialog({
                   }}
                 >
                   <summary style={{ cursor: 'pointer', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
-                    Creator Option: Official YouTube Captions API (Owner OAuth Token)
+                    Creator Option: Official YouTube Captions API (Videos You Manage)
                   </summary>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)', marginTop: 'var(--space-2)' }}>
                     <p style={{ lineHeight: 'var(--leading-relaxed)' }}>
-                      YouTube&apos;s official Captions API only authorizes caption downloads for videos you own or manage. For third-party public videos, use <strong>Import Transcript Instead</strong> above.
+                      Official Google Captions API retrieves captions only for YouTube videos you own or manage. Third-party videos require <strong>Import Transcript Instead</strong> (.srt, .vtt, or pasted text) or direct video upload.
                     </p>
+                    {oauthStatus?.connected ? (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+                        <span className="badge badge-ready" style={{ fontSize: 10 }}>
+                          Google Connected{oauthStatus.channel_title ? ` (${oauthStatus.channel_title})` : ''}
+                        </span>
+                        <span style={{ color: 'var(--color-text-muted)' }}>Click Import above to check &amp; pull captions for videos you manage.</span>
+                      </div>
+                    ) : oauthStatus?.oauth_configured ? (
+                      <div>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={handleConnectGoogleOAuth}
+                        >
+                          Connect Google Account (Captions Permission)
+                        </button>
+                      </div>
+                    ) : (
+                      <p style={{ color: 'var(--color-text-muted)' }}>
+                        Google OAuth credentials are managed strictly on the backend and are optional.
+                      </p>
+                    )}
                     <input
                       className="input"
                       type="password"
                       autoComplete="off"
-                      placeholder="Optional YouTube OAuth 2.0 Bearer token (never saved)"
+                      placeholder="Optional manual OAuth 2.0 Bearer token (never saved)"
                       value={youtubeOauthToken}
                       onChange={e => setYoutubeOauthToken(e.target.value)}
                       disabled={isUploading}
@@ -1022,7 +1064,7 @@ export default function UploadDialog({
                     Supported URL Sources (up to {maxUrlSizeMb} MB / {maxDurationHoursLabel})
                   </p>
                   <p>
-                    Direct MP4/WebM/MP3/WAV/M4A/OGG/FLAC URLs, TED, Vimeo, public HLS/DASH streams, and Podcast RSS feeds import directly. Public YouTube links work in local/self-hosted setups, while cloud servers are often blocked by YouTube — if blocked, use <strong>Import Transcript Instead</strong> (includes embedded YouTube playback) or upload the video file.
+                    Direct MP4, WebM, MP3, WAV, M4A, OGG, and FLAC URLs, plus Vimeo, TED, public HLS/DASH streams, and Podcast RSS feeds import directly. For YouTube links: playback is available through the embedded player, authorized captions can be retrieved for videos you manage, and other videos require an imported transcript or direct file upload.
                   </p>
                 </div>
               </div>
@@ -1034,8 +1076,17 @@ export default function UploadDialog({
                 <button
                   className="btn btn-primary"
                   onClick={handleUrlSubmit}
-                  disabled={isUploading || isPreviewing || !urlValue.trim() || (Boolean(previewBlocked) && !youtubeOauthToken.trim())}
-                  title={previewBlocked && !youtubeOauthToken.trim() ? 'Automatic server import is blocked for this URL — use Import Transcript Instead, Open Embedded Player, or supply an owner OAuth token.' : undefined}
+                  disabled={
+                    isUploading ||
+                    isPreviewing ||
+                    !urlValue.trim() ||
+                    (Boolean(previewBlocked) && !youtubeOauthToken.trim() && !oauthStatus?.connected)
+                  }
+                  title={
+                    previewBlocked && !youtubeOauthToken.trim() && !oauthStatus?.connected
+                      ? 'Use Open Embedded Player, Import Transcript Instead, Upload Video File, or connect Google OAuth for videos you manage.'
+                      : undefined
+                  }
                 >
                   {isUploading
                     ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Importing…</>
@@ -1186,7 +1237,7 @@ export default function UploadDialog({
                     Reliable YouTube &amp; Long-Video Alternative (up to {maxDurationHoursLabel})
                   </p>
                   <p>
-                    When YouTube blocks automated downloads from our cloud server IP, open the video on YouTube, click <strong>&hellip;more &rarr; Show transcript</strong>, copy-paste it here (or upload <code>.srt</code> / <code>.vtt</code>). Timestamped Q&amp;A, semantic search, and synced YouTube playback work directly.
+                    Open the video on YouTube, click <strong>&hellip;more &rarr; Show transcript</strong>, and paste it here (or upload an <code>.srt</code> or <code>.vtt</code> file). EchoTrace preserves timestamps, saves searchable sections, enables Ask AI, and pairs playback with the embedded YouTube player.
                   </p>
                 </div>
               </div>

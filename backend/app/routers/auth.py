@@ -7,6 +7,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.dependencies.auth import (
@@ -34,6 +35,13 @@ from app.services.auth_service import (
 )
 from app.services.email_service import send_password_reset_email
 from app.services.registry_service import is_production_env
+from app.services.youtube_oauth_service import (
+    build_youtube_authorize_url,
+    disconnect_youtube_oauth,
+    exchange_youtube_oauth_callback,
+    get_youtube_oauth_status,
+    resolve_frontend_redirect_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -490,3 +498,82 @@ def reset_password_endpoint(
 
     _clear_session_cookie(response)
     return ResetPasswordResponse(**result)
+
+
+# ---------------------------------------------------------
+# Optional Google OAuth 2.0 (YouTube Owner Captions)
+# ---------------------------------------------------------
+@router.get(
+    "/youtube/status",
+    status_code=status.HTTP_200_OK,
+    summary="Check whether Google OAuth for owned YouTube captions is configured and connected",
+)
+def youtube_oauth_status_endpoint(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return get_youtube_oauth_status(current_user["id"])
+
+
+@router.get(
+    "/youtube/authorize",
+    status_code=status.HTTP_200_OK,
+    summary="Generate Google OAuth 2.0 consent URL for YouTube Captions API (owned videos)",
+)
+def youtube_oauth_authorize_endpoint(
+    next_path: str = Query("/settings"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, str]:
+    try:
+        authorize_url = build_youtube_authorize_url(
+            user_id=current_user["id"],
+            next_path=next_path,
+        )
+        return {"authorize_url": authorize_url}
+    except RuntimeError as cfg_err:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(cfg_err),
+        )
+
+
+@router.get(
+    "/youtube/callback",
+    summary="Server-side Google OAuth 2.0 callback for YouTube Captions API",
+    include_in_schema=False,
+)
+def youtube_oauth_callback_endpoint(
+    code: Optional[str] = Query(default=None),
+    state: Optional[str] = Query(default=None),
+    error: Optional[str] = Query(default=None),
+):
+    if error:
+        target = resolve_frontend_redirect_url("/settings", {"youtube_oauth": "error", "reason": str(error)[:120]})
+        return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
+
+    if not code or not state:
+        target = resolve_frontend_redirect_url("/settings", {"youtube_oauth": "error", "reason": "missing_code"})
+        return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
+
+    try:
+        res = exchange_youtube_oauth_callback(code=code, state=state)
+        params: Dict[str, str] = {"youtube_oauth": "connected"}
+        if res.get("channel_title"):
+            params["channel"] = str(res["channel_title"])[:80]
+        target = resolve_frontend_redirect_url(res.get("next_path") or "/settings", params)
+        return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
+    except Exception as exc:
+        logger.warning("YouTube OAuth callback failed cleanly: %s", exc)
+        target = resolve_frontend_redirect_url("/settings", {"youtube_oauth": "error", "reason": "authorization_failed"})
+        return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
+
+
+@router.post(
+    "/youtube/disconnect",
+    status_code=status.HTTP_200_OK,
+    summary="Disconnect stored Google OAuth YouTube caption credentials for this user",
+)
+def youtube_oauth_disconnect_endpoint(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    disconnected = disconnect_youtube_oauth(current_user["id"])
+    return {"success": True, "disconnected": disconnected}
