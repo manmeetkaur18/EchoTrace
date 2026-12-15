@@ -14,6 +14,7 @@ import {
   Clock,
   RefreshCw,
   Info,
+  Play,
 } from 'lucide-react';
 import { uploadMediaFile, ingestMediaUrl, previewMediaUrl, importTranscript } from '../api';
 import { useToast } from '../contexts/ToastContext';
@@ -163,6 +164,7 @@ export default function UploadDialog({
   // URL import state
   const [urlValue, setUrlValue] = useState('');
   const [episodeValue, setEpisodeValue] = useState('');
+  const [youtubeOauthToken, setYoutubeOauthToken] = useState('');
   const [urlError, setUrlError] = useState('');
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [previewData, setPreviewData] = useState(null);
@@ -254,6 +256,7 @@ export default function UploadDialog({
     setUploadProgress(null);
     setUrlValue('');
     setEpisodeValue('');
+    setYoutubeOauthToken('');
     setUrlError('');
     setPreviewData(null);
     setIsPreviewing(false);
@@ -409,6 +412,7 @@ export default function UploadDialog({
     }
 
     const episode = episodeValue.trim() || null;
+    const oauthToken = youtubeOauthToken.trim() || null;
     const expectedKey = `${trimmed}||${episode || ''}`;
     previewRequestIdRef.current += 1;
     setIsPreviewing(false);
@@ -430,7 +434,8 @@ export default function UploadDialog({
       if (
         currentPreview &&
         !currentPreview.supported &&
-        currentPreview.availability !== 'temporarily_unavailable'
+        currentPreview.availability !== 'temporarily_unavailable' &&
+        !oauthToken
       ) {
         if (currentPreview.reason) {
           setUrlError(currentPreview.reason);
@@ -440,9 +445,13 @@ export default function UploadDialog({
         return;
       }
 
-      const result = await ingestMediaUrl(trimmed, episode);
+      const result = await ingestMediaUrl(trimmed, episode, false, { youtubeOauthToken: oauthToken });
       if (result.deduplicated) {
         addToast('This URL is already imported or processing. Opening existing recording.', 'info');
+      } else if (result.status === 'waiting_for_transcript') {
+        addToast('Opened embedded YouTube workspace — import a transcript to unlock Ask AI.', 'info');
+      } else if (oauthToken || result.media_type === 'transcript') {
+        addToast('Captions retrieved via official YouTube API. Indexing transcript.', 'success');
       } else {
         addToast('URL import started. Downloading and transcribing in background.', 'success');
       }
@@ -451,6 +460,26 @@ export default function UploadDialog({
       onUploadSuccess(result.recording_id);
     } catch (err) {
       const msg = err.message || 'URL import failed';
+      setUrlError(msg);
+      addToast(msg, 'error');
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleOpenEmbeddedPlayer = async () => {
+    const trimmed = urlValue.trim();
+    if (!trimmed || !isValidHttpUrl(trimmed) || isUploading) return;
+    setIsUploading(true);
+    setUrlError('');
+    try {
+      const result = await ingestMediaUrl(trimmed, null, false, { embedOnly: true });
+      addToast('Opened embedded YouTube player. Import a transcript or upload the video to enable Ask AI.', 'info');
+      reset();
+      onClose();
+      onUploadSuccess(result.recording_id);
+    } catch (err) {
+      const msg = err.message || 'Could not open embedded YouTube workspace.';
       setUrlError(msg);
       addToast(msg, 'error');
     } finally {
@@ -541,7 +570,7 @@ export default function UploadDialog({
     previewData.availability !== 'temporarily_unavailable';
   const isServerBlockedError = Boolean(
     previewData?.availability === 'server_blocked' ||
-    (urlError && /blocked server access|confirm you're not a bot/i.test(urlError))
+    (urlError && /restricts automated access from this server|blocked server access|confirm you're not a bot/i.test(urlError))
   );
 
   return (
@@ -915,6 +944,16 @@ export default function UploadDialog({
                       >
                         <FileText size={12} /> Import Transcript Instead
                       </button>
+                      {(quickHint === 'youtube' || previewData?.platform === 'youtube') && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={handleOpenEmbeddedPlayer}
+                          disabled={isUploading}
+                        >
+                          <Play size={12} /> Open Embedded Player
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
@@ -925,6 +964,37 @@ export default function UploadDialog({
                     </div>
                   )}
                 </div>
+              )}
+
+              {(quickHint === 'youtube' || previewData?.platform === 'youtube') && (
+                <details
+                  style={{
+                    padding: 'var(--space-2) var(--space-3)',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-bg-elevated)',
+                    border: '1px solid var(--color-border-subtle)',
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--color-text-secondary)',
+                  }}
+                >
+                  <summary style={{ cursor: 'pointer', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
+                    Creator Option: Official YouTube Captions API (Owner OAuth Token)
+                  </summary>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)', marginTop: 'var(--space-2)' }}>
+                    <p style={{ lineHeight: 'var(--leading-relaxed)' }}>
+                      YouTube&apos;s official Captions API only authorizes caption downloads for videos you own or manage. For third-party public videos, use <strong>Import Transcript Instead</strong> above.
+                    </p>
+                    <input
+                      className="input"
+                      type="password"
+                      autoComplete="off"
+                      placeholder="Optional YouTube OAuth 2.0 Bearer token (never saved)"
+                      value={youtubeOauthToken}
+                      onChange={e => setYoutubeOauthToken(e.target.value)}
+                      disabled={isUploading}
+                    />
+                  </div>
+                </details>
               )}
 
               {/* Supported Sources Guide */}
@@ -957,8 +1027,8 @@ export default function UploadDialog({
                 <button
                   className="btn btn-primary"
                   onClick={handleUrlSubmit}
-                  disabled={isUploading || isPreviewing || !urlValue.trim() || Boolean(previewBlocked)}
-                  title={previewBlocked ? 'Automatic server import is blocked for this URL — use Import Transcript Instead or Upload Video File.' : undefined}
+                  disabled={isUploading || isPreviewing || !urlValue.trim() || (Boolean(previewBlocked) && !youtubeOauthToken.trim())}
+                  title={previewBlocked && !youtubeOauthToken.trim() ? 'Automatic server import is blocked for this URL — use Import Transcript Instead, Open Embedded Player, or supply an owner OAuth token.' : undefined}
                 >
                   {isUploading
                     ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Importing…</>

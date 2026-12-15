@@ -186,16 +186,16 @@ export default function RecordingsSidebar({
                   </span>
                 </div>
 
-                {rec.status === 'failed' && rec.error_message && (
+                {(rec.status === 'failed' || rec.status === 'waiting_for_transcript') && rec.error_message && (
                   <p style={{
                     fontSize: '0.72rem',
-                    color: '#fda4af',
+                    color: rec.status === 'waiting_for_transcript' ? '#fcd34d' : '#fda4af',
                     marginTop: '6px',
                     whiteSpace: 'nowrap',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                   }} title={rec.error_message}>
-                    ⚠️ {rec.error_message}
+                    {rec.status === 'waiting_for_transcript' ? 'Waiting for transcript' : `⚠️ ${rec.error_message}`}
                   </p>
                 )}
               </div>

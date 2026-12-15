@@ -673,13 +673,22 @@ export async function previewMediaUrl(url, requestedEpisode = null) {
 /**
  * Ingests media from a supported video URL, direct audio/video URL, or podcast RSS feed.
  */
-export async function ingestMediaUrl(url, requestedEpisode = null, force = false) {
+export async function ingestMediaUrl(url, requestedEpisode = null, force = false, options = {}) {
+  const { youtubeOauthToken = null, embedOnly = false } = options || {};
+  const payload = { url, requested_episode: requestedEpisode, force };
+  if (youtubeOauthToken && youtubeOauthToken.trim()) {
+    payload.youtube_oauth_token = youtubeOauthToken.trim();
+  }
+  if (embedOnly) {
+    payload.embed_only = true;
+  }
+
   let res;
   try {
     res = await authFetch(`${API_BASE_URL}/media/url?async_process=true`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, requested_episode: requestedEpisode, force }),
+      body: JSON.stringify(payload),
       timeoutMs: 30000,
     });
   } catch (netErr) {

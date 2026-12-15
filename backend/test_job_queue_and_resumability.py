@@ -173,6 +173,7 @@ class TestPersistentJobQueueAndResumability(unittest.TestCase):
         with (
             patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
             patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=i7l_wSgTOP0"),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=None),
             patch("app.api.media.find_recording_by_source_url", return_value=None),
             patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
             patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
@@ -182,7 +183,7 @@ class TestPersistentJobQueueAndResumability(unittest.TestCase):
             self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED, msg=resp.text)
             pdata = resp.json()
             job_id = pdata["job_id"]
-            self.assertEqual(pdata["processing_stage"], "queued")
+            self.assertEqual(pdata["processing_stage"], "url_validated")
 
             claimed = job_queue_service.claim_next_job("test-worker", db_path=self.db_path)
             self.assertEqual(claimed["job_id"], job_id)

@@ -114,6 +114,11 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
     raw_lower = raw.lower()
 
     # 1. YouTube platform policy / server access block / unavailability
+    if "youtube restricts automated access from this server" in raw_lower:
+        return (
+            "YouTube restricts automated access from this server. "
+            "You can still use the embedded player and import a transcript file or upload the video directly."
+        )
     if "youtube" in raw_lower and ("youtube downloading is restricted" in raw_lower or "unauthorized scraping" in raw_lower):
         return "YouTube downloading is restricted. Please save the audio/video file locally and upload it directly."
     if (
@@ -124,8 +129,8 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
         or "blocked automated access" in raw_lower
     ):
         return (
-            "YouTube blocked server access from this cloud host. Your EchoTrace account is active — "
-            "use Import Transcript or upload the video file directly."
+            "YouTube blocked server access from this server. You can still use the embedded player and "
+            "import a transcript file or upload the video directly."
         )
     if (
         "was not found or is no longer available" in raw_lower

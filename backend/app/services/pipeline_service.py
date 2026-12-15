@@ -435,8 +435,20 @@ def ingest_recording(
         # Stage 4: Document Embedding Generation (Gemini)
         # ---------------------------------------------------------
         total_chunks = len(chunks)
-        active_result_stage = "generating_transcript" if result_stage == "generating_transcript" else "generating_results"
-        result_label = "Generating searchable transcript" if active_result_stage == "generating_transcript" else "Generating results"
+        active_result_stage = (
+            result_stage
+            if result_stage in ("generating_transcript", "indexing_transcript")
+            else "generating_results"
+        )
+        result_label = (
+            "Indexing searchable transcript"
+            if active_result_stage == "indexing_transcript"
+            else (
+                "Generating searchable transcript"
+                if active_result_stage == "generating_transcript"
+                else "Generating results"
+            )
+        )
         _report_stage(
             active_result_stage,
             86,

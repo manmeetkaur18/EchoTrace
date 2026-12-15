@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import httpx
 
@@ -631,6 +631,80 @@ def fetch_official_youtube_metadata(video_id: str) -> Optional[SourceMetadata]:
     return fetch_youtube_oembed_metadata(video_id)
 
 
+def fetch_authorized_youtube_captions(
+    video_id: str,
+    oauth_access_token: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Optional official YouTube Data API v3 Captions retriever.
+    Only works when an authenticated OAuth 2.0 token belonging to the video owner/editor
+    is supplied (either explicitly per request or via YOUTUBE_OAUTH_ACCESS_TOKEN).
+    Third-party public videos return 401/403 from YouTube's Captions API; returns None cleanly
+    so the caller never assumes third-party captions can be downloaded via API.
+    """
+    token = (oauth_access_token or os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN", "")).strip()
+    if not token or not video_id:
+        return None
+
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    list_url = f"https://www.googleapis.com/youtube/v3/captions?part=snippet&videoId={quote(video_id)}"
+    try:
+        with httpx.Client(trust_env=False, timeout=10.0) as client:
+            list_resp = client.get(list_url, headers=headers)
+            if list_resp.status_code in (401, 403, 404):
+                logger.info(
+                    "Official YouTube Captions API unavailable for video '%s' (HTTP %s — owner OAuth consent required).",
+                    video_id,
+                    list_resp.status_code,
+                )
+                return None
+            if list_resp.status_code != 200:
+                logger.warning("YouTube Captions API captions.list returned status %s for '%s'.", list_resp.status_code, video_id)
+                return None
+
+            tracks = (list_resp.json() or {}).get("items") or []
+            if not tracks:
+                return None
+
+            selected = None
+            for tr in tracks:
+                snip = tr.get("snippet") or {}
+                if str(snip.get("language") or "").lower().startswith("en") and snip.get("trackKind") != "ASR":
+                    selected = tr
+                    break
+            if selected is None:
+                for tr in tracks:
+                    snip = tr.get("snippet") or {}
+                    if str(snip.get("language") or "").lower().startswith("en"):
+                        selected = tr
+                        break
+            if selected is None:
+                selected = tracks[0]
+
+            caption_id = str(selected.get("id") or "").strip()
+            if not caption_id:
+                return None
+
+            dl_url = f"https://www.googleapis.com/youtube/v3/captions/{quote(caption_id)}?tfmt=srt"
+            dl_resp = client.get(dl_url, headers={"Authorization": f"Bearer {token}"})
+            if dl_resp.status_code in (401, 403, 404):
+                logger.info(
+                    "Official YouTube captions.download denied for video '%s' (HTTP %s — owner edit permission required).",
+                    video_id,
+                    dl_resp.status_code,
+                )
+                return None
+            if dl_resp.status_code != 200 or not (dl_resp.text or "").strip():
+                return None
+
+            from app.services.transcript_import_service import parse_imported_transcript
+
+            return parse_imported_transcript(dl_resp.text, filename=f"{video_id}.srt")
+    except Exception as exc:
+        logger.warning("Authorized YouTube captions lookup failed for '%s': %s", video_id, type(exc).__name__)
+        return None
+
+
 # ---------------------------------------------------------
 # Provider Base & Implementations
 # ---------------------------------------------------------
@@ -662,11 +736,90 @@ class DirectMediaProvider(BaseURLProvider):
         path_lower = urlparse(url).path.lower()
         return any(path_lower.endswith(ext) for ext in DIRECT_DOWNLOAD_EXTENSIONS)
 
-    def fetch_metadata(self, url: str) -> SourceMetadata:
+    def fetch_metadata(self, url: str, verify_remote: bool = True) -> SourceMetadata:
+        from app.services import url_ingestion_service
+
         parsed = urlparse(url)
         filename = Path(parsed.path).name or "Direct Media"
         ext = Path(parsed.path).suffix.lower()
         media_type = "video" if ext in (".mp4", ".webm") else "audio"
+
+        if verify_remote:
+            current_url = url_ingestion_service.validate_url_security(url)
+            redirects = 0
+            try:
+                with httpx.Client(
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(timeout=12.0, connect=8.0),
+                    trust_env=False,
+                ) as client:
+                    resp = None
+                    while redirects <= url_ingestion_service.MAX_REDIRECTS:
+                        resp = client.head(current_url, headers={"User-Agent": "EchoTrace/1.0"})
+                        if resp.status_code in (405, 501):
+                            resp = client.get(
+                                current_url,
+                                headers={"User-Agent": "EchoTrace/1.0", "Range": "bytes=0-63"},
+                            )
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            redirects += 1
+                            if redirects > url_ingestion_service.MAX_REDIRECTS:
+                                raise DownloadFailedError("Too many redirects while inspecting direct media URL.", retryable=False)
+                            redir_headers = (
+                                {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                                if hasattr(resp, "headers") and hasattr(resp.headers, "items")
+                                else {}
+                            )
+                            loc = redir_headers.get("location")
+                            if not loc:
+                                raise DownloadFailedError("Direct media redirect missing Location header.", retryable=False)
+                            current_url = url_ingestion_service.validate_url_security(urljoin(current_url, loc))
+                            continue
+                        break
+                    else:
+                        raise DownloadFailedError("Too many redirects while inspecting direct media URL.", retryable=False)
+
+                    if resp is not None:
+                        if resp.status_code in (401, 403, 404, 410):
+                            raise AccessRestrictedError(
+                                f"Direct media URL is inaccessible (HTTP {resp.status_code})."
+                            )
+                        if resp.status_code >= 500 or resp.status_code == 429:
+                            raise TemporarilyUnavailableError(
+                                f"Remote media server returned HTTP {resp.status_code}. Please try again shortly."
+                            )
+                        resp_headers = (
+                            {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                            if hasattr(resp, "headers") and hasattr(resp.headers, "items")
+                            else {}
+                        )
+                        ct = resp_headers.get("content-type", "").split(";")[0].strip().lower()
+                        if ct in ("text/html", "application/xhtml+xml", "text/xml", "application/xml", "application/json", "text/plain"):
+                            raise UnsupportedSourceError(
+                                "This URL resolves to a webpage or text document, not a supported audio or video file."
+                            )
+                        if ct.startswith("video/"):
+                            media_type = "video"
+                        elif ct.startswith("audio/"):
+                            media_type = "audio"
+
+                        cl_hdr = resp_headers.get("content-length")
+                        if cl_hdr and cl_hdr.isdigit():
+                            max_bytes = get_max_ytdlp_download_size_bytes()
+                            if int(cl_hdr) > max_bytes:
+                                raise DownloadFailedError(
+                                    f"Source media size ({int(cl_hdr) / (1024 * 1024):.1f} MB) exceeds maximum allowed URL limit of {max_bytes // (1024 * 1024)} MB.",
+                                    retryable=False,
+                                )
+            except URLSourceError:
+                raise
+            except ValueError as val_err:
+                raise UnsupportedSourceError(str(val_err)) from val_err
+            except Exception as exc:
+                raise TemporarilyUnavailableError(
+                    "Could not reach direct media URL for inspection. Please verify the link."
+                ) from exc
+
         return SourceMetadata(
             url=url,
             provider=self.name,
@@ -682,17 +835,22 @@ class DirectMediaProvider(BaseURLProvider):
         recording_id: str,
         requested_episode: Optional[str] = None,
         progress_callback: Optional[Callable[[str], None]] = None,
+        detail_callback: Optional[Callable[[str, Optional[int], Optional[str]], None]] = None,
     ) -> ProviderDownloadResult:
         from app.services import url_ingestion_service
 
         if progress_callback:
             progress_callback("downloading_media")
+        if detail_callback:
+            detail_callback("downloading_media", 30, "Downloading direct media file...")
 
-        meta = self.fetch_metadata(url)
+        meta = self.fetch_metadata(url, verify_remote=False)
+        max_bytes = get_max_ytdlp_download_size_bytes()
         with _DOWNLOAD_SEMAPHORE:
             downloaded_path, ext = url_ingestion_service.download_media_from_url(
                 url=url,
                 recording_id=recording_id,
+                max_bytes=max_bytes,
             )
 
         # Normalize .webm/.ogg/.flac into core .mp4/.m4a if needed
@@ -701,6 +859,7 @@ class DirectMediaProvider(BaseURLProvider):
             source_path=downloaded_path,
             recording_id=recording_id,
             target_dir=target_upload_dir,
+            max_bytes=max_bytes,
         )
         # Clean up original pre-normalization file if extension changed
         if downloaded_path.resolve() != final_path.resolve() and downloaded_path.exists():
@@ -725,10 +884,13 @@ class PodcastProvider(BaseURLProvider):
 
     def can_handle(self, url: str) -> bool:
         parsed = urlparse(url)
+        host = _normalize_host(parsed.hostname)
         path_lower = parsed.path.lower()
         return (
-            path_lower.endswith(".rss")
+            host.startswith(("feeds.", "rss."))
+            or path_lower.endswith(".rss")
             or path_lower.endswith(".xml")
+            or path_lower.endswith("/rss")
             or path_lower.endswith("/feed")
             or "feed=" in parsed.query.lower()
             or path_lower.endswith("/podcast")
@@ -1178,14 +1340,19 @@ class YtDlpProvider(BaseURLProvider):
         if progress_callback:
             progress_callback("fetching_metadata")
         if detail_callback:
-            detail_callback("fetching_video", 14, "Fetching video details and stream formats...")
+            detail_callback("fetching_metadata", 16, "Retrieving video metadata and stream formats...")
 
         meta = self.fetch_metadata(url)
 
         if progress_callback:
+            progress_callback("metadata_retrieved")
+        if detail_callback:
+            detail_callback("metadata_retrieved", 22, "Metadata retrieved — preparing download...")
+
+        if progress_callback:
             progress_callback("downloading_media")
         if detail_callback:
-            detail_callback("downloading", 20, "Downloading media...")
+            detail_callback("downloading_media", 28, "Downloading media...")
 
         max_download_bytes = get_max_ytdlp_download_size_bytes()
         max_mb = max_download_bytes // (1024 * 1024)
@@ -1431,7 +1598,7 @@ class URLSourceResolver:
             # Try yt-dlp extraction for compatible public pages; Unsupported URL fails clearly
             provider = self.ytdlp_provider
 
-        if isinstance(provider, YtDlpProvider):
+        if isinstance(provider, (YtDlpProvider, DirectMediaProvider)):
             return provider.download(
                 url=safe_url,
                 recording_id=recording_id,

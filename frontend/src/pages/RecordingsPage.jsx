@@ -124,6 +124,7 @@ export default function RecordingsPage({
               <option value="all">All Statuses</option>
               <option value="ready">Ready</option>
               <option value="processing">Processing</option>
+              <option value="waiting_for_transcript">Waiting for transcript</option>
               <option value="failed">Failed</option>
             </select>
 
@@ -280,8 +281,15 @@ export default function RecordingsPage({
                       <p className="truncate" style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
                         {recording.original_filename}
                       </p>
-                      {recording.error_message && recording.status === 'failed' && (
-                        <p className="truncate" style={{ fontSize: 'var(--text-xs)', color: 'var(--color-danger)' }}>
+                      {recording.error_message &&
+                        (recording.status === 'failed' || recording.status === 'waiting_for_transcript') && (
+                        <p
+                          className="truncate"
+                          style={{
+                            fontSize: 'var(--text-xs)',
+                            color: recording.status === 'waiting_for_transcript' ? 'var(--color-warning)' : 'var(--color-danger)',
+                          }}
+                        >
                           {recording.error_message}
                         </p>
                       )}
@@ -301,7 +309,7 @@ export default function RecordingsPage({
                   </span>
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-1)' }}>
-                    {recording.status === 'ready' && (
+                    {(recording.status === 'ready' || recording.status === 'waiting_for_transcript') && (
                       <button
                         className="btn btn-ghost btn-icon btn-sm"
                         onClick={(e) => { e.stopPropagation(); handleOpen(recording); }}

@@ -1,4 +1,5 @@
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
@@ -122,6 +123,8 @@ class UrlIngestRequest(BaseModel):
     recording_id: Optional[str] = None
     requested_episode: Optional[str] = None
     force: bool = False
+    youtube_oauth_token: Optional[str] = None
+    embed_only: bool = False
 
 
 class UrlPreviewRequest(BaseModel):
@@ -158,17 +161,22 @@ _STAGE_PROGRESS_PERCENT = {
     "uploading": 5,
     "upload_completed": 18,
     "queued": 5,
-    "validating_url": 10,
-    "fetching_metadata": 14,
-    "fetching_video": 14,
-    "downloading_media": 25,
-    "downloading": 25,
+    "url_validated": 12,
+    "validating_url": 12,
+    "metadata_retrieved": 22,
+    "fetching_metadata": 22,
+    "fetching_video": 22,
+    "transcript_available": 45,
+    "waiting_for_transcript": 30,
+    "downloading_media": 28,
+    "downloading": 28,
     "normalizing_media": 50,
     "extracting_audio": 58,
     "transcribing": 72,
     "chunking_transcript": 85,
     "generating_results": 86,
     "generating_transcript": 86,
+    "indexing_transcript": 95,
     "generating_embeddings": 86,
     "indexing": 97,
     "ready": 100,
@@ -244,6 +252,7 @@ def run_transcript_ingestion_background(
             existing_transcript=parsed_transcript,
             progress_callback=_make_stage_updater(recording_id),
             detail_callback=_make_detail_updater(recording_id),
+            result_stage="indexing_transcript",
         )
         upsert_recording_meta(
             recording_id=recording_id,
@@ -251,6 +260,7 @@ def run_transcript_ingestion_background(
             processing_stage="ready",
             duration_seconds=outcome.get("duration_seconds"),
             chunk_count=outcome.get("chunk_count", 0),
+            clear_error=True,
         )
         logger.info("Background transcript ingestion succeeded for recording '%s'.", recording_id)
     except Exception as exc:
@@ -404,22 +414,53 @@ def run_url_ingestion_background(
         safe_msg = sanitize_error_message(exc)
         enriched_title = None
         enriched_thumb = None
+        enriched_dur = None
+        vid = None
+        is_blocked_yt = False
         try:
             from app.services.url_ingestion_service import extract_youtube_video_id
-            from app.services.url_providers import fetch_official_youtube_metadata
+            from app.services.url_providers import (
+                ServerBlockedError,
+                cleanup_ytdlp_staging_dir,
+                fetch_official_youtube_metadata,
+            )
 
             vid = extract_youtube_video_id(url)
             if vid:
+                if isinstance(exc, ServerBlockedError):
+                    is_blocked_yt = True
+                    cleanup_ytdlp_staging_dir(recording_id)
                 official = fetch_official_youtube_metadata(vid)
                 if official and official.title:
                     enriched_title = official.title
                     enriched_thumb = official.thumbnail_url
+                    enriched_dur = official.duration_seconds
         except Exception:
             pass
+
+        if is_blocked_yt and vid:
+            upsert_recording_meta(
+                recording_id=recording_id,
+                original_filename=enriched_title,
+                media_type="youtube",
+                duration_seconds=enriched_dur,
+                thumbnail_url=enriched_thumb,
+                source_url=url,
+                platform="youtube",
+                status="waiting_for_transcript",
+                processing_stage="waiting_for_transcript",
+                error_message=(
+                    "YouTube restricts automated access from this server. "
+                    "You can still use the embedded player and import a transcript file or upload the video directly."
+                ),
+            )
+            return
+
         upsert_recording_meta(
             recording_id=recording_id,
             original_filename=enriched_title,
             thumbnail_url=enriched_thumb,
+            duration_seconds=enriched_dur,
             status="failed",
             processing_stage="failed",
             error_message=safe_msg,
@@ -665,6 +706,12 @@ async def ingest_url_endpoint(
     """
     import uuid
     from app.services.url_ingestion_service import extract_youtube_video_id, validate_url_security
+    from app.services.url_providers import (
+        AVAILABILITY_ACCESS_RESTRICTED,
+        URLSourceError,
+        fetch_authorized_youtube_captions,
+        fetch_official_youtube_metadata,
+    )
 
     clean_url = payload.url.strip()
     if not clean_url:
@@ -678,11 +725,19 @@ async def ingest_url_endpoint(
             detail=sanitize_error_message(sec_err) or "Invalid or restricted URL.",
         )
 
+    explicit_oauth_token = (payload.youtube_oauth_token or "").strip() or None
+    effective_oauth_token = explicit_oauth_token or (os.getenv("YOUTUBE_OAUTH_ACCESS_TOKEN", "").strip() or None)
+
     # Duplicate ingestion guard strictly scoped to the same user
-    if not payload.force and not payload.recording_id:
+    if not payload.force and not payload.recording_id and not explicit_oauth_token:
+        dedupe_statuses = (
+            ("processing", "ready", "waiting_for_transcript")
+            if payload.embed_only
+            else ("processing", "ready")
+        )
         existing = find_recording_by_source_url(
             safe_url,
-            statuses=("processing", "ready"),
+            statuses=dedupe_statuses,
             owner_user_id=current_user["id"],
         )
         if existing:
@@ -711,9 +766,117 @@ async def ingest_url_endpoint(
     else:
         rec_id = str(uuid.uuid4())
 
+    vid = extract_youtube_video_id(safe_url)
+    if vid:
+        official = None
+        try:
+            official = await run_in_threadpool(fetch_official_youtube_metadata, vid)
+        except URLSourceError as src_err:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=sanitize_error_message(src_err) or str(src_err),
+            )
+        except Exception:
+            official = None
+
+        if official and official.availability == AVAILABILITY_ACCESS_RESTRICTED:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=official.reason or "This video is private or unavailable.",
+            )
+
+        if effective_oauth_token:
+            parsed_captions = await run_in_threadpool(fetch_authorized_youtube_captions, vid, effective_oauth_token)
+            if parsed_captions:
+                segments = parsed_captions.get("segments") or []
+                derived_dur = round(max((float(s["end"]) for s in segments), default=0.0), 2)
+                resolved_title = (official.title if official and official.title else None) or safe_url
+                upsert_recording_meta(
+                    recording_id=rec_id,
+                    original_filename=resolved_title,
+                    saved_filename=f"{rec_id}.transcript",
+                    media_type="transcript",
+                    file_size=len((parsed_captions.get("text") or "").encode("utf-8", errors="ignore")),
+                    status="processing",
+                    processing_stage="transcript_available",
+                    duration_seconds=derived_dur or (official.duration_seconds if official else None),
+                    chunk_count=0,
+                    source_url=safe_url,
+                    thumbnail_url=official.thumbnail_url if official else None,
+                    platform="youtube",
+                    owner_user_id=current_user["id"],
+                    clear_error=True,
+                )
+                if async_process:
+                    enqueue_job(
+                        recording_id=rec_id,
+                        job_type="transcript_ingest",
+                        payload={"parsed_transcript": parsed_captions},
+                        user_id=current_user["id"],
+                        stage="transcript_available",
+                        progress_percent=45,
+                        stage_detail="Authorized YouTube captions retrieved; indexing transcript...",
+                        max_attempts=1,
+                    )
+                else:
+                    await run_in_threadpool(run_transcript_ingestion_background, rec_id, parsed_captions)
+
+                meta = get_recording_meta(rec_id)
+                merged = _merge_job_fields(
+                    meta or {"recording_id": rec_id, "status": "processing", "processing_stage": "transcript_available"}
+                )
+                cur_status = meta.get("status", "processing") if meta else "processing"
+                cur_stage = merged["effective_stage"] or "transcript_available"
+                return {
+                    "success": True,
+                    "job_id": rec_id,
+                    "recording_id": rec_id,
+                    "media_type": "transcript",
+                    "message": "Authorized YouTube captions retrieved; indexing transcript.",
+                    "status": cur_status,
+                    "processing_stage": cur_stage,
+                    "stage_detail": merged["stage_detail"],
+                    "progress_percent": merged["progress_percent"],
+                    "deduplicated": False,
+                }
+
+        if payload.embed_only:
+            resolved_title = (official.title if official and official.title else None) or safe_url
+            upsert_recording_meta(
+                recording_id=rec_id,
+                original_filename=resolved_title,
+                saved_filename=f"{rec_id}.youtube",
+                media_type="youtube",
+                file_size=0,
+                status="waiting_for_transcript",
+                processing_stage="waiting_for_transcript",
+                duration_seconds=official.duration_seconds if official else None,
+                chunk_count=0,
+                source_url=safe_url,
+                thumbnail_url=official.thumbnail_url if official else None,
+                platform="youtube",
+                owner_user_id=current_user["id"],
+                error_message=(
+                    "YouTube restricts automated access from this server. "
+                    "You can still use the embedded player and import a transcript file or upload the video directly."
+                ),
+            )
+            return {
+                "success": True,
+                "job_id": rec_id,
+                "recording_id": rec_id,
+                "media_type": "youtube",
+                "message": "YouTube workspace created with embedded player; waiting for transcript.",
+                "status": "waiting_for_transcript",
+                "processing_stage": "waiting_for_transcript",
+                "stage_detail": "Waiting for transcript import or video upload...",
+                "progress_percent": 30,
+                "deduplicated": False,
+            }
+
     initial_media_type = "video" if safe_url.lower().endswith((".mp4", ".webm")) else "audio"
     initial_saved_fn = f"{rec_id}.mp4" if initial_media_type == "video" else f"{rec_id}.media"
-    initial_platform = "youtube" if extract_youtube_video_id(safe_url) else None
+    initial_platform = "youtube" if vid else None
 
     upsert_recording_meta(
         recording_id=rec_id,
@@ -722,7 +885,7 @@ async def ingest_url_endpoint(
         media_type=initial_media_type,
         file_size=0,
         status="processing",
-        processing_stage="queued",
+        processing_stage="url_validated",
         source_url=safe_url,
         platform=initial_platform,
         owner_user_id=current_user["id"],
@@ -738,9 +901,9 @@ async def ingest_url_endpoint(
                 "requested_episode": payload.requested_episode,
             },
             user_id=current_user["id"],
-            stage="queued",
-            progress_percent=5,
-            stage_detail="Queued for video metadata & download...",
+            stage="url_validated",
+            progress_percent=12,
+            stage_detail="URL validated — queued for metadata & media processing...",
             max_attempts=2,
         )
     else:
@@ -862,7 +1025,7 @@ async def import_transcript_endpoint(
     if target_rec_id is None and safe_url:
         failed_existing = find_recording_by_source_url(
             safe_url,
-            statuses=("failed",),
+            statuses=("failed", "waiting_for_transcript"),
             owner_user_id=current_user["id"],
         )
         if failed_existing is not None:
@@ -979,6 +1142,11 @@ async def retry_recording_endpoint(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Recording '{clean_id}' is already ready.",
+        )
+    if meta.get("status") == "waiting_for_transcript":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="YouTube restricts automated downloads from this server. Import a transcript or upload the file directly.",
         )
 
     retry_url = meta.get("source_url")

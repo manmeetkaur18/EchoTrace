@@ -25,28 +25,34 @@ function formatFileSize(bytes) {
 }
 
 const STATUS_CONFIG = {
-  ready:      { label: 'Completed',  className: 'badge-ready',      Icon: CheckCircle },
-  completed:  { label: 'Completed',  className: 'badge-ready',      Icon: CheckCircle },
-  processing: { label: 'Processing', className: 'badge-processing', Icon: Loader2    },
-  uploaded:   { label: 'Queued',     className: 'badge-uploaded',   Icon: Upload     },
-  failed:     { label: 'Failed',     className: 'badge-failed',     Icon: AlertCircle},
+  ready:                  { label: 'Completed',              className: 'badge-ready',      Icon: CheckCircle },
+  completed:              { label: 'Completed',              className: 'badge-ready',      Icon: CheckCircle },
+  processing:             { label: 'Processing',             className: 'badge-processing', Icon: Loader2     },
+  waiting_for_transcript: { label: 'Waiting for transcript', className: 'badge-uploaded',   Icon: FileText    },
+  uploaded:               { label: 'Queued',                 className: 'badge-uploaded',   Icon: Upload      },
+  failed:                 { label: 'Failed',                 className: 'badge-failed',     Icon: AlertCircle },
 };
 
 export const STAGE_LABELS = {
   uploading: 'Uploading',
   upload_completed: 'Upload completed',
   queued: 'Queued',
-  validating_url: 'Fetching video',
-  fetching_metadata: 'Fetching video',
-  fetching_video: 'Fetching video',
-  downloading_media: 'Downloading',
-  downloading: 'Downloading',
+  url_validated: 'URL validated',
+  validating_url: 'URL validated',
+  metadata_retrieved: 'Metadata retrieved',
+  fetching_metadata: 'Metadata retrieved',
+  fetching_video: 'Metadata retrieved',
+  transcript_available: 'Transcript available',
+  waiting_for_transcript: 'Waiting for transcript',
+  downloading_media: 'Downloading media',
+  downloading: 'Downloading media',
   normalizing_media: 'Extracting audio',
   extracting_audio: 'Extracting audio',
   transcribing: 'Transcribing',
-  chunking_transcript: 'Generating results',
-  generating_embeddings: 'Generating results',
-  indexing: 'Generating results',
+  chunking_transcript: 'Indexing transcript',
+  generating_embeddings: 'Indexing transcript',
+  indexing: 'Indexing transcript',
+  indexing_transcript: 'Indexing transcript',
   generating_results: 'Generating results',
   generating_transcript: 'Generating transcript',
   ready: 'Completed',
@@ -145,8 +151,15 @@ export default function RecordingCard({ recording, isActive, onSelect, onDelete,
         </div>
       )}
 
-      {recording.status === 'failed' && recording.error_message && (
-        <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-danger)', lineHeight: 'var(--leading-relaxed)', padding: '0 var(--space-1)' }}>
+      {(recording.status === 'failed' || recording.status === 'waiting_for_transcript') && recording.error_message && (
+        <p
+          style={{
+            fontSize: 'var(--text-xs)',
+            color: recording.status === 'waiting_for_transcript' ? 'var(--color-warning)' : 'var(--color-danger)',
+            lineHeight: 'var(--leading-relaxed)',
+            padding: '0 var(--space-1)',
+          }}
+        >
           {recording.error_message}
         </p>
       )}
@@ -163,7 +176,7 @@ export default function RecordingCard({ recording, isActive, onSelect, onDelete,
       </div>
 
       <div className="recording-card-actions">
-        {recording.status === 'ready' && (
+        {(recording.status === 'ready' || recording.status === 'waiting_for_transcript') && (
           <button
             className="btn btn-secondary btn-sm"
             onClick={e => { e.stopPropagation(); onSelect(recording); }}

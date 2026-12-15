@@ -590,7 +590,7 @@ export default function SettingsPage({
                             {rec.original_filename}
                           </p>
                           <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', textTransform: 'capitalize' }}>
-                            Status: {rec.status === 'uploaded' ? 'Queued' : rec.status}
+                            Status: {rec.status === 'uploaded' ? 'Queued' : rec.status === 'waiting_for_transcript' ? 'Waiting for transcript' : rec.status}
                           </p>
                         </div>
 

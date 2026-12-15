@@ -639,6 +639,7 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
         with (
             patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
             patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=QlFQTil6aOk"),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=None),
             patch("app.api.media.find_recording_by_source_url", return_value=None),
             patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
             patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
@@ -652,8 +653,8 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             pdata = post_resp.json()
             self.assertEqual(pdata["job_id"], pdata["recording_id"])
             self.assertEqual(pdata["status"], "processing")
-            self.assertEqual(pdata["processing_stage"], "queued")
-            self.assertEqual(pdata["progress_percent"], 5)
+            self.assertEqual(pdata["processing_stage"], "url_validated")
+            self.assertEqual(pdata["progress_percent"], 12)
 
             # Simulate page reload polling /status after stage advances
             media_service.upsert_recording_meta(
@@ -664,6 +665,177 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             status_resp = self.client.get(f"/media/{pdata['job_id']}/status")
             self.assertEqual(status_resp.status_code, status.HTTP_200_OK)
             self.assertEqual(status_resp.json()["progress_percent"], 72)
+
+    def test_youtube_url_formats_live_shorts_and_authorized_captions_api(self):
+        """Supports live/shorts/watch/youtu.be URLs and official OAuth YouTube Captions API with safe 403 handling."""
+        import socket
+
+        with patch(
+            "socket.getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+        ):
+            for raw, expected_id in (
+                ("https://www.youtube.com/watch?v=v9AHBtbk-E0&t=12s", "v9AHBtbk-E0"),
+                ("https://youtu.be/v9AHBtbk-E0?si=share123", "v9AHBtbk-E0"),
+                ("https://www.youtube.com/shorts/v9AHBtbk-E0", "v9AHBtbk-E0"),
+                ("https://www.youtube.com/live/v9AHBtbk-E0?feature=share", "v9AHBtbk-E0"),
+            ):
+                norm = url_ingestion_service.validate_url_security(raw)
+                self.assertEqual(url_ingestion_service.extract_youtube_video_id(norm), expected_id)
+
+        # Third-party public video without owner permissions returns 403 -> None cleanly
+        mock_client_403 = MagicMock()
+        mock_client_403.__enter__.return_value.get.return_value = MagicMock(status_code=403, text="Forbidden")
+        with patch("app.services.url_providers.httpx.Client", return_value=mock_client_403):
+            self.assertIsNone(url_providers.fetch_authorized_youtube_captions("v9AHBtbk-E0", "token-non-owner"))
+
+        # Video owner with valid OAuth token receives parsed SRT captions
+        list_resp = MagicMock(
+            status_code=200,
+            json=lambda: {"items": [{"id": "cap-en-1", "snippet": {"language": "en", "trackKind": "standard"}}]},
+        )
+        dl_resp = MagicMock(
+            status_code=200,
+            text="1\n00:00:00,000 --> 00:00:04,000\nAuthorized creator captions work.\n",
+        )
+        mock_client_ok = MagicMock()
+        mock_client_ok.__enter__.return_value.get.side_effect = [list_resp, dl_resp]
+        with patch("app.services.url_providers.httpx.Client", return_value=mock_client_ok):
+            parsed = url_providers.fetch_authorized_youtube_captions("v9AHBtbk-E0", "ya29.owner-token")
+        self.assertIsNotNone(parsed)
+        self.assertIn("Authorized creator captions work.", parsed["text"])
+        self.assertEqual(parsed["segments"][0]["end"], 4.0)
+
+    def test_direct_media_preview_rejects_html_webpage_and_supports_podcast_feeds_prefix(self):
+        """Rejects HTML webpages during DirectMedia & webpage preview and matches feeds.*/rss.* podcast URLs."""
+        mock_html_client = MagicMock()
+        mock_html_client.__enter__.return_value.head.return_value = MagicMock(
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            url="https://example.com/webpage.mp4",
+        )
+        with (
+            patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u),
+            patch("app.services.url_providers.httpx.Client", return_value=mock_html_client),
+        ):
+            preview_direct_html = URLSourceResolver().inspect_url("https://example.com/webpage.mp4").to_preview_dict()
+        self.assertFalse(preview_direct_html["supported"])
+        self.assertEqual(preview_direct_html["availability"], AVAILABILITY_UNSUPPORTED)
+
+        with (
+            patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u),
+            patch(
+                "subprocess.run",
+                return_value=MagicMock(returncode=1, stdout="", stderr="ERROR: Unsupported URL: https://example.com/article"),
+            ),
+        ):
+            preview_webpage = URLSourceResolver().inspect_url("https://example.com/article").to_preview_dict()
+        self.assertFalse(preview_webpage["supported"])
+        self.assertEqual(preview_webpage["availability"], AVAILABILITY_UNSUPPORTED)
+
+        self.assertTrue(PodcastProvider().can_handle("https://feeds.simplecast.com/example-podcast"))
+
+    def test_blocked_youtube_job_becomes_waiting_for_transcript_and_embed_only_and_oauth_flows(self):
+        """Blocked YouTube worker jobs enter waiting_for_transcript; embed_only & owner OAuth flows persist properly."""
+        from app import worker
+        from app.services import job_queue_service
+
+        official_meta = url_providers.SourceMetadata(
+            url="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+            provider="youtube_oembed",
+            platform="youtube",
+            availability=AVAILABILITY_SUPPORTED,
+            title="How To Attract Money, Love & Career?",
+            uploader="Mitesh",
+            thumbnail_url="https://i.ytimg.com/vi/v9AHBtbk-E0/hqdefault.jpg",
+            duration_seconds=4698.0,
+        )
+
+        # 1. Worker handles ServerBlockedError on YouTube url_ingest -> waiting_for_transcript
+        blocked_rec_id = "rec-yt-wait-1"
+        with (
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=official_meta),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.run_url_ingestion_background", side_effect=ServerBlockedError("blocked")),
+        ):
+            media_service.upsert_recording_meta(
+                recording_id=blocked_rec_id,
+                original_filename="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+                saved_filename=f"{blocked_rec_id}.mp4",
+                media_type="video",
+                status="processing",
+                processing_stage="url_validated",
+                source_url="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+                platform="youtube",
+                owner_user_id=self.test_user["id"],
+                db_path=self.db_path,
+            )
+            job = job_queue_service.enqueue_job(
+                recording_id=blocked_rec_id,
+                job_type="url_ingest",
+                payload={"url": "https://www.youtube.com/watch?v=v9AHBtbk-E0"},
+                user_id=self.test_user["id"],
+            )
+            claimed = job_queue_service.claim_next_job("test-worker")
+            self.assertIsNotNone(claimed)
+            worker.process_single_job(claimed)
+
+            meta_after = media_service.get_recording_meta(blocked_rec_id, db_path=self.db_path)
+            self.assertEqual(meta_after["status"], "waiting_for_transcript")
+            self.assertEqual(meta_after["processing_stage"], "waiting_for_transcript")
+            self.assertEqual(meta_after["media_type"], "youtube")
+            self.assertIn("YouTube restricts automated access from this server", meta_after["error_message"])
+            self.assertEqual(job_queue_service.get_job(job["job_id"])["status"], "completed")
+
+        # 2. Retry rejected cleanly on waiting_for_transcript + embed_only creates workspace + OAuth captions flow
+        with (
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.url_ingestion_service.validate_url_security", side_effect=lambda u: u),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=official_meta),
+            patch("app.api.media.find_recording_by_source_url", return_value=None),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+        ):
+            retry_resp = self.client.post(f"/media/{blocked_rec_id}/retry")
+            self.assertEqual(retry_resp.status_code, status.HTTP_409_CONFLICT)
+
+            embed_resp = self.client.post(
+                "/media/url?async_process=true",
+                json={"url": "https://www.youtube.com/watch?v=v9AHBtbk-E0", "embed_only": True},
+            )
+            self.assertEqual(embed_resp.status_code, status.HTTP_202_ACCEPTED, msg=embed_resp.text)
+            edata = embed_resp.json()
+            self.assertEqual(edata["status"], "waiting_for_transcript")
+            self.assertEqual(edata["media_type"], "youtube")
+            self.assertEqual(edata["progress_percent"], 30)
+
+            with (
+                patch(
+                    "app.services.url_providers.fetch_authorized_youtube_captions",
+                    return_value={
+                        "text": "Owner captions",
+                        "segments": [{"id": 0, "start": 0.0, "end": 5.0, "text": "Owner captions"}],
+                    },
+                ),
+                patch(
+                    "app.api.media.ingest_recording",
+                    return_value={"duration_seconds": 5.0, "chunk_count": 1},
+                ),
+            ):
+                oauth_resp = self.client.post(
+                    "/media/url?async_process=false",
+                    json={
+                        "url": "https://www.youtube.com/watch?v=v9AHBtbk-E0",
+                        "youtube_oauth_token": "ya29.owner-token",
+                        "force": True,
+                    },
+                )
+                self.assertEqual(oauth_resp.status_code, status.HTTP_202_ACCEPTED, msg=oauth_resp.text)
+                odata = oauth_resp.json()
+                self.assertEqual(odata["status"], "ready")
+                self.assertEqual(odata["media_type"], "transcript")
 
 
 if __name__ == "__main__":

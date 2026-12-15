@@ -15,10 +15,14 @@ STAGE_PROGRESS_MAP = {
     "upload_completed": 18,
     "queued": 5,
     "validating_url": 10,
-    "fetching_metadata": 14,
-    "fetching_video": 14,
-    "downloading_media": 25,
-    "downloading": 25,
+    "url_validated": 12,
+    "fetching_metadata": 16,
+    "fetching_video": 16,
+    "metadata_retrieved": 22,
+    "transcript_available": 45,
+    "waiting_for_transcript": 30,
+    "downloading_media": 28,
+    "downloading": 28,
     "normalizing_media": 50,
     "extracting_audio": 58,
     "transcribing": 72,
@@ -26,7 +30,8 @@ STAGE_PROGRESS_MAP = {
     "generating_results": 86,
     "generating_transcript": 86,
     "generating_embeddings": 86,
-    "indexing": 97,
+    "indexing": 95,
+    "indexing_transcript": 95,
     "ready": 100,
     "completed": 100,
     "failed": 0,
@@ -38,6 +43,8 @@ def compute_stage_progress(status_val: Optional[str], stage: Optional[str], expl
         return 100
     if status_val == "failed" or stage == "failed":
         return None
+    if status_val == "waiting_for_transcript":
+        return 30
     if isinstance(explicit_progress, int) and not isinstance(explicit_progress, bool) and 0 <= explicit_progress <= 100:
         if stage in ("queued", "validating_url") and explicit_progress == 0:
             return STAGE_PROGRESS_MAP.get(stage or "queued", 5)

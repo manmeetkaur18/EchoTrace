@@ -316,19 +316,21 @@ def classify_source_url(url: str) -> str:
         if path_lower.endswith(ext):
             return "hls_dash"
 
-    # Common RSS feed extensions or query patterns
+    from app.services.url_providers import YTDLP_KNOWN_HOSTS, _host_matches, _normalize_host
+
+    host = _normalize_host(parsed.hostname)
+    # Common RSS feed host/extension patterns
     if (
-        path_lower.endswith(".rss")
+        host.startswith(("feeds.", "rss."))
+        or path_lower.endswith(".rss")
         or path_lower.endswith(".xml")
+        or path_lower.endswith("/rss")
         or path_lower.endswith("/feed")
         or "feed=" in parsed.query.lower()
         or path_lower.endswith("/podcast")
     ):
         return "podcast_rss"
 
-    from app.services.url_providers import YTDLP_KNOWN_HOSTS, _host_matches, _normalize_host
-
-    host = _normalize_host(parsed.hostname)
     if _host_matches(host, YTDLP_KNOWN_HOSTS):
         return "ytdlp_video"
 
@@ -829,9 +831,9 @@ def ingest_from_url(
     from app.services.url_providers import URLSourceResolver
 
     if progress_callback:
-        progress_callback("validating_url")
+        progress_callback("url_validated")
     if detail_callback:
-        detail_callback("fetching_video", 10, "Validating video URL...")
+        detail_callback("url_validated", 12, "URL validated...")
 
     # 1. Validate URL security
     safe_url = validate_url_security(url)

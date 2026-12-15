@@ -184,7 +184,11 @@ export default function RecordingWorkspacePage({
         setCurrentRecording(meta);
         onUpdateRecording?.(meta);
 
-        if (meta.status === 'ready' || meta.status === 'failed') {
+        if (
+          meta.status === 'ready' ||
+          meta.status === 'failed' ||
+          meta.status === 'waiting_for_transcript'
+        ) {
           clearInterval(interval);
         }
       } catch (err) {
@@ -384,6 +388,55 @@ export default function RecordingWorkspacePage({
               />
             </div>
           )}
+        </div>
+      )}
+
+      {/* Waiting for Transcript Banner */}
+      {currentRecording.status === 'waiting_for_transcript' && (
+        <div className="alert alert-warning animate-fade-up" style={{ flexShrink: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
+            <FileText size={18} style={{ flexShrink: 0 }} />
+            <div className="alert-body">
+              <p className="alert-title">Waiting for Transcript</p>
+              <p className="alert-message">
+                {currentRecording.error_message ||
+                  'YouTube restricts automated access from this server. You can still use the embedded player and import a transcript file or upload the video directly.'}
+              </p>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
+            {onOpenTranscriptImport && (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() =>
+                  onOpenTranscriptImport({
+                    recordingId: currentRecording.recording_id,
+                    sourceUrl: currentRecording.source_url || '',
+                    thumbnailUrl: currentRecording.thumbnail_url || '',
+                    title: /^https?:\/\//i.test(currentRecording.original_filename || '')
+                      ? ''
+                      : currentRecording.original_filename || '',
+                  })
+                }
+              >
+                <FileText size={12} /> Import Transcript Instead
+              </button>
+            )}
+            {onOpenFileUpload && (
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={onOpenFileUpload}
+              >
+                <Upload size={12} /> Upload Video File
+              </button>
+            )}
+            <button
+              className="btn btn-danger btn-sm"
+              onClick={() => onDeleteRecording(currentRecording.recording_id)}
+            >
+              Delete Recording
+            </button>
+          </div>
         </div>
       )}
 

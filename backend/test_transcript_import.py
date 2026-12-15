@@ -391,6 +391,56 @@ Second line of caption.
             self.assertEqual(retry_resp.status_code, status.HTTP_409_CONFLICT)
             self.assertIn("Import Transcript", retry_resp.json()["detail"])
 
+    def test_waiting_for_transcript_auto_upgrades_on_srt_import(self):
+        """A waiting_for_transcript YouTube recording upgrades cleanly in place when a transcript is imported."""
+        chroma_client = chromadb.PersistentClient(path=str(self.chroma_dir))
+        test_col = chroma_client.get_or_create_collection(
+            name="echotrace_wait_upgrade",
+            metadata={"hnsw:space": "cosine"},
+        )
+        fake_vec = [0.05] * 768
+        waiting_id = "33333333-4444-4555-8666-777777777777"
+        media_service.upsert_recording_meta(
+            recording_id=waiting_id,
+            original_filename="Waiting YouTube Workspace",
+            saved_filename=f"{waiting_id}.youtube",
+            media_type="youtube",
+            status="waiting_for_transcript",
+            processing_stage="waiting_for_transcript",
+            error_message="YouTube restricts automated access from this server.",
+            source_url="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+            thumbnail_url="https://i.ytimg.com/vi/v9AHBtbk-E0/hqdefault.jpg",
+            platform="youtube",
+            owner_user_id=self.test_user["id"],
+            db_path=self.db_path,
+        )
+
+        srt_bytes = b"1\n00:00:00,000 --> 00:00:06,000\nMindset shifts compound daily.\n"
+        with (
+            patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=v9AHBtbk-E0"),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=None),
+            patch("app.services.pipeline_service.embed_document", return_value=fake_vec),
+            patch("app.services.vector_store_service.get_vector_collection", return_value=test_col),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.api.media.find_recording_by_source_url", side_effect=lambda *a, **kw: media_service.find_recording_by_source_url(*a, **kw, db_path=self.db_path)),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+        ):
+            resp = self.client.post(
+                "/media/transcript?async_process=false",
+                data={"source_url": "https://www.youtube.com/watch?v=v9AHBtbk-E0"},
+                files={"file": ("mindset.srt", srt_bytes, "application/x-subrip")},
+            )
+            self.assertEqual(resp.status_code, status.HTTP_201_CREATED, msg=resp.text)
+            self.assertEqual(resp.json()["recording_id"], waiting_id)
+
+            status_meta = self.client.get(f"/media/{waiting_id}/status").json()
+            self.assertEqual(status_meta["status"], "ready")
+            self.assertEqual(status_meta["media_type"], "transcript")
+            self.assertEqual(status_meta["platform"], "youtube")
+            self.assertIsNone(status_meta["error_message"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

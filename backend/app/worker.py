@@ -51,8 +51,8 @@ def process_single_job(job: Dict[str, Any]) -> None:
     payload = job.get("payload") or {}
 
     logger.info("Worker processing job '%s' (type=%s, attempt=%s/%s)...", job_id, job_type, job.get("attempts"), job.get("max_attempts"))
-    initial_stage = "fetching_video" if job_type == "url_ingest" else ("upload_completed" if job_type == "file_ingest" else "queued")
-    initial_detail = "Upload completed — starting background processing..." if job_type == "file_ingest" else "Starting worker task..."
+    initial_stage = "url_validated" if job_type == "url_ingest" else ("upload_completed" if job_type == "file_ingest" else "queued")
+    initial_detail = "Upload completed — starting background processing..." if job_type == "file_ingest" else ("URL validated..." if job_type == "url_ingest" else "Starting worker task...")
     update_job_progress(job_id, stage=initial_stage, stage_detail=initial_detail)
 
     try:
@@ -82,6 +82,43 @@ def process_single_job(job: Dict[str, Any]) -> None:
         else:
             raise ValueError(f"Unknown job_type '{job_type}'.")
     except Exception as exc:
+        from app.services.url_ingestion_service import extract_youtube_video_id
+        from app.services.url_providers import ServerBlockedError, fetch_official_youtube_metadata
+
+        if job_type == "url_ingest" and isinstance(exc, ServerBlockedError):
+            raw_url = str(payload.get("url") or "")
+            vid = extract_youtube_video_id(raw_url)
+            if vid:
+                cleanup_ytdlp_staging_dir(recording_id)
+                enriched_title = None
+                enriched_thumb = None
+                enriched_dur = None
+                try:
+                    official = fetch_official_youtube_metadata(vid)
+                    if official:
+                        enriched_title = official.title
+                        enriched_thumb = official.thumbnail_url
+                        enriched_dur = official.duration_seconds
+                except Exception:
+                    pass
+                upsert_recording_meta(
+                    recording_id=recording_id,
+                    original_filename=enriched_title,
+                    media_type="youtube",
+                    duration_seconds=enriched_dur,
+                    thumbnail_url=enriched_thumb,
+                    source_url=raw_url,
+                    platform="youtube",
+                    status="waiting_for_transcript",
+                    processing_stage="waiting_for_transcript",
+                    error_message=(
+                        "YouTube restricts automated access from this server. "
+                        "You can still use the embedded player and import a transcript file or upload the video directly."
+                    ),
+                )
+                complete_job(job_id)
+                return
+
         retryable = bool(isinstance(exc, URLSourceError) and getattr(exc, "retryable", False))
         safe_msg = sanitize_error_message(exc) or "Processing failed."
         requeued = fail_job(job_id, safe_msg, retryable=retryable)
@@ -93,21 +130,21 @@ def process_single_job(job: Dict[str, Any]) -> None:
             cleanup_ytdlp_staging_dir(recording_id)
             enriched_title = None
             enriched_thumb = None
+            enriched_dur = None
             try:
-                from app.services.url_ingestion_service import extract_youtube_video_id
-                from app.services.url_providers import fetch_official_youtube_metadata
-
                 vid = extract_youtube_video_id(str(payload.get("url") or ""))
                 if vid:
                     official = fetch_official_youtube_metadata(vid)
                     if official and official.title:
                         enriched_title = official.title
                         enriched_thumb = official.thumbnail_url
+                        enriched_dur = official.duration_seconds
             except Exception:
                 pass
             upsert_recording_meta(
                 recording_id=recording_id,
                 original_filename=enriched_title,
+                duration_seconds=enriched_dur,
                 thumbnail_url=enriched_thumb,
                 status="failed",
                 processing_stage="failed",
