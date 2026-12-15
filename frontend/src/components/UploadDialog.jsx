@@ -179,6 +179,8 @@ export default function UploadDialog({
   const transcriptFileInputRef = useRef(null);
   const abortControllerRef = useRef(null);
   const cancelProbeRef = useRef(null);
+  const previewRequestIdRef = useRef(0);
+  const lastPreviewKeyRef = useRef('');
   const { addToast } = useToast();
 
   useEffect(() => {
@@ -193,10 +195,56 @@ export default function UploadDialog({
     }
   }, [open, initialTab, initialDraft]);
 
+  const runUrlPreview = async (targetUrl, targetEpisode = '') => {
+    const trimmedUrl = (targetUrl || '').trim();
+    const cleanEpisode = (targetEpisode || '').trim();
+    const requestKey = `${trimmedUrl}||${cleanEpisode}`;
+    const reqId = ++previewRequestIdRef.current;
+    lastPreviewKeyRef.current = requestKey;
+
+    setUrlError('');
+    setPreviewData(null);
+    setIsPreviewing(true);
+    try {
+      const data = await previewMediaUrl(trimmedUrl, cleanEpisode || null);
+      if (previewRequestIdRef.current !== reqId) return null;
+      setPreviewData(data);
+      if (!data.supported && data.reason) {
+        setUrlError(data.reason);
+      }
+      return data;
+    } catch (err) {
+      if (previewRequestIdRef.current !== reqId) return null;
+      setUrlError(err.message || 'Could not inspect URL.');
+      return null;
+    } finally {
+      if (previewRequestIdRef.current === reqId) {
+        setIsPreviewing(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!open || tab !== 'url' || isUploading) return undefined;
+    const trimmed = urlValue.trim();
+    const cleanEpisode = episodeValue.trim();
+    if (!trimmed || !isValidHttpUrl(trimmed)) return undefined;
+
+    const requestKey = `${trimmed}||${cleanEpisode}`;
+    if (requestKey === lastPreviewKeyRef.current) return undefined;
+
+    const timer = setTimeout(() => {
+      runUrlPreview(trimmed, cleanEpisode);
+    }, 550);
+    return () => clearTimeout(timer);
+  }, [open, tab, urlValue, episodeValue, isUploading]);
+
   if (!open) return null;
 
   const reset = () => {
     abortControllerRef.current = null;
+    previewRequestIdRef.current += 1;
+    lastPreviewKeyRef.current = '';
     setSelectedFile(null);
     setFileError('');
     setUploadProgress(null);
@@ -215,9 +263,18 @@ export default function UploadDialog({
   };
 
   const handleClose = () => {
-    if (isUploading || isPreviewing) return;
+    if (isUploading) return;
     reset();
     onClose();
+  };
+
+  const switchTab = (nextTab) => {
+    if (isUploading) return;
+    if (nextTab !== 'url') {
+      previewRequestIdRef.current += 1;
+      setIsPreviewing(false);
+    }
+    setTab(nextTab);
   };
 
   const validateFile = (file) => {
@@ -331,20 +388,7 @@ export default function UploadDialog({
       return;
     }
 
-    setUrlError('');
-    setPreviewData(null);
-    setIsPreviewing(true);
-    try {
-      const data = await previewMediaUrl(trimmed, episodeValue.trim() || null);
-      setPreviewData(data);
-      if (!data.supported && data.reason) {
-        setUrlError(data.reason);
-      }
-    } catch (err) {
-      setUrlError(err.message || 'Could not inspect URL.');
-    } finally {
-      setIsPreviewing(false);
-    }
+    await runUrlPreview(trimmed, episodeValue.trim());
   };
 
   const handleUrlSubmit = async () => {
@@ -358,10 +402,38 @@ export default function UploadDialog({
       return;
     }
 
+    const episode = episodeValue.trim() || null;
+    const expectedKey = `${trimmed}||${episode || ''}`;
+    previewRequestIdRef.current += 1;
+    setIsPreviewing(false);
     setUrlError('');
     setIsUploading(true);
     try {
-      const episode = episodeValue.trim() || null;
+      let currentPreview = lastPreviewKeyRef.current === expectedKey ? previewData : null;
+      if (!currentPreview) {
+        try {
+          const inspected = await previewMediaUrl(trimmed, episode);
+          lastPreviewKeyRef.current = expectedKey;
+          setPreviewData(inspected);
+          currentPreview = inspected;
+        } catch (_) {
+          // If metadata preview times out or errors transiently, still allow queuing background ingest.
+        }
+      }
+
+      if (
+        currentPreview &&
+        !currentPreview.supported &&
+        currentPreview.availability !== 'temporarily_unavailable'
+      ) {
+        if (currentPreview.reason) {
+          setUrlError(currentPreview.reason);
+        } else {
+          setUrlError('This URL cannot be downloaded automatically from this server.');
+        }
+        return;
+      }
+
       const result = await ingestMediaUrl(trimmed, episode);
       if (result.deduplicated) {
         addToast('This URL is already imported or processing. Opening existing recording.', 'info');
@@ -451,7 +523,10 @@ export default function UploadDialog({
     selectedFile &&
     (VIDEO_EXTENSIONS.includes(getFileExtension(selectedFile.name)) ||
       selectedFile.type?.startsWith('video'));
-  const previewBlocked = previewData && !previewData.supported;
+  const previewBlocked =
+    previewData &&
+    !previewData.supported &&
+    previewData.availability !== 'temporarily_unavailable';
   const isServerBlockedError = Boolean(
     previewData?.availability === 'server_blocked' ||
     (urlError && /blocked server access|confirm you're not a bot/i.test(urlError))
@@ -471,7 +546,7 @@ export default function UploadDialog({
           <button
             className="btn btn-ghost btn-icon"
             onClick={handleClose}
-            disabled={isUploading || isPreviewing}
+            disabled={isUploading}
             aria-label="Close"
           >
             <X size={16} />
@@ -483,7 +558,7 @@ export default function UploadDialog({
           <button
             className={`tab-btn ${tab === 'file' ? 'active' : ''}`}
             aria-label="Upload File"
-            onClick={() => !isUploading && !isPreviewing && setTab('file')}
+            onClick={() => switchTab('file')}
           >
             <Upload size={14} style={{ flexShrink: 0 }} />
             <span><span className="upload-tab-prefix">Upload </span>File</span>
@@ -491,7 +566,7 @@ export default function UploadDialog({
           <button
             className={`tab-btn ${tab === 'url' ? 'active' : ''}`}
             aria-label="Add a Link"
-            onClick={() => !isUploading && !isPreviewing && setTab('url')}
+            onClick={() => switchTab('url')}
           >
             <Link2 size={14} style={{ flexShrink: 0 }} />
             <span><span className="upload-tab-prefix">Add a </span>Link</span>
@@ -499,7 +574,7 @@ export default function UploadDialog({
           <button
             className={`tab-btn ${tab === 'transcript' ? 'active' : ''}`}
             aria-label="Import Transcript"
-            onClick={() => !isUploading && !isPreviewing && setTab('transcript')}
+            onClick={() => switchTab('transcript')}
           >
             <FileText size={14} style={{ flexShrink: 0 }} />
             <span><span className="upload-tab-prefix">Import </span>Transcript</span>
@@ -673,6 +748,9 @@ export default function UploadDialog({
                     placeholder="https://youtube.com/watch?v=... or https://example.com/video.mp4"
                     value={urlValue}
                     onChange={e => {
+                      previewRequestIdRef.current += 1;
+                      lastPreviewKeyRef.current = '';
+                      setIsPreviewing(false);
                       setUrlValue(e.target.value);
                       setUrlError('');
                       setPreviewData(null);
@@ -683,7 +761,7 @@ export default function UploadDialog({
                         handlePreviewUrl();
                       }
                     }}
-                    disabled={isUploading || isPreviewing}
+                    disabled={isUploading}
                   />
                   <button
                     type="button"
@@ -711,8 +789,15 @@ export default function UploadDialog({
                     type="text"
                     placeholder="Leave blank for latest episode, or enter episode title"
                     value={episodeValue}
-                    onChange={e => setEpisodeValue(e.target.value)}
-                    disabled={isUploading || isPreviewing}
+                    onChange={e => {
+                      previewRequestIdRef.current += 1;
+                      lastPreviewKeyRef.current = '';
+                      setIsPreviewing(false);
+                      setPreviewData(null);
+                      setUrlError('');
+                      setEpisodeValue(e.target.value);
+                    }}
+                    disabled={isUploading}
                   />
                 </div>
               )}
@@ -848,13 +933,13 @@ export default function UploadDialog({
                     Supported URL Sources (up to {maxUrlSizeMb} MB / {maxDurationHoursLabel})
                   </p>
                   <p>
-                    Public YouTube links (watch, youtu.be, and Shorts), Vimeo, compatible public sites, direct MP4/WebM/MP3/WAV/M4A/OGG/FLAC URLs, public HLS/DASH streams, and Podcast RSS feeds. Private, login-gated, paywalled, DRM-protected, and live streams are not supported.
+                    Direct MP4/WebM/MP3/WAV/M4A/OGG/FLAC URLs, TED, Vimeo, public HLS/DASH streams, and Podcast RSS feeds import directly. Public YouTube links work in local/self-hosted setups, while cloud servers are often blocked by YouTube — if blocked, use <strong>Import Transcript Instead</strong> (includes embedded YouTube playback) or upload the video file.
                   </p>
                 </div>
               </div>
 
               <div className="modal-actions-row">
-                <button className="btn btn-secondary" onClick={handleClose} disabled={isUploading || isPreviewing}>
+                <button className="btn btn-secondary" onClick={handleClose} disabled={isUploading}>
                   Cancel
                 </button>
                 <button
