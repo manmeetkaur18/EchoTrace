@@ -79,12 +79,15 @@ export default function RecordingWorkspacePage({
   });
   const [transcriptChunks, setTranscriptChunks] = useState([]);
   const [isLoadingTranscript, setIsLoadingTranscript] = useState(false);
+  const [transcriptError, setTranscriptError] = useState('');
   const [currentTime, setCurrentTime] = useState(0);
   const [targetSeekTime, setTargetSeekTime] = useState(() => {
     const t = parseFloat(searchParams.get('t'));
     return !isNaN(t) && t >= 0 ? t : null;
   });
   const [loadError, setLoadError] = useState(null);
+  const loadedTranscriptIdRef = useRef(null);
+  const transcriptRequestIdRef = useRef(0);
 
   const [layoutMode, setLayoutMode] = useState(readStoredLayout);
   const [customLeftPct, setCustomLeftPct] = useState(readStoredSplitPct);
@@ -99,10 +102,38 @@ export default function RecordingWorkspacePage({
     }
   }, [id, recordings]);
 
-  // Load details and transcript
+  const loadTranscript = useCallback(async (targetId, force = false) => {
+    if (!targetId) return;
+    if (!force && loadedTranscriptIdRef.current === targetId) return;
+
+    const reqSeq = ++transcriptRequestIdRef.current;
+    setIsLoadingTranscript(true);
+    setTranscriptError('');
+
+    try {
+      const trData = await getRecordingTranscript(targetId);
+      if (transcriptRequestIdRef.current !== reqSeq) return;
+      loadedTranscriptIdRef.current = targetId;
+      setTranscriptChunks(trData.chunks || []);
+    } catch (err) {
+      if (transcriptRequestIdRef.current !== reqSeq) return;
+      loadedTranscriptIdRef.current = null;
+      setTranscriptError(err?.message || 'Failed to load transcript.');
+    } finally {
+      if (transcriptRequestIdRef.current === reqSeq) {
+        setIsLoadingTranscript(false);
+      }
+    }
+  }, []);
+
+  // Load recording metadata when route id changes
   useEffect(() => {
     if (!id) return;
     let isMounted = true;
+    loadedTranscriptIdRef.current = null;
+    transcriptRequestIdRef.current += 1;
+    setTranscriptChunks([]);
+    setTranscriptError('');
 
     const loadData = async () => {
       try {
@@ -111,21 +142,9 @@ export default function RecordingWorkspacePage({
         if (!isMounted) return;
         setCurrentRecording(meta);
         onUpdateRecording?.(meta);
-
-        if (meta.status === 'ready') {
-          setIsLoadingTranscript(true);
-          const trData = await getRecordingTranscript(id);
-          if (isMounted) {
-            setTranscriptChunks(trData.chunks || []);
-            setIsLoadingTranscript(false);
-          }
-        } else {
-          setTranscriptChunks([]);
-        }
       } catch (err) {
         if (isMounted) {
           setLoadError(err.message || 'Failed to load recording');
-          setIsLoadingTranscript(false);
         }
       }
     };
@@ -137,23 +156,33 @@ export default function RecordingWorkspacePage({
     };
   }, [id]);
 
-  // Polling if recording is actively processing
+  // Ensure transcript always loads whenever recording enters 'ready' (even if updated by App global poll)
+  const activeRecId = currentRecording?.recording_id;
+  const activeRecStatus = currentRecording?.status;
   useEffect(() => {
-    if (!currentRecording || currentRecording.status !== 'processing') return;
+    if (!id || activeRecId !== id) return;
+    if (activeRecStatus === 'ready') {
+      loadTranscript(id);
+    } else if (activeRecStatus && activeRecStatus !== 'ready') {
+      loadedTranscriptIdRef.current = null;
+      setTranscriptChunks([]);
+      setTranscriptError('');
+    }
+  }, [id, activeRecId, activeRecStatus, loadTranscript]);
+
+  // Polling if recording is actively processing (depends only on id & status so progress ticks don't reset the timer)
+  useEffect(() => {
+    if (!activeRecId || activeRecStatus !== 'processing') return;
+    let cancelled = false;
 
     const interval = setInterval(async () => {
       try {
-        const meta = await getRecordingStatus(currentRecording.recording_id);
+        const meta = await getRecordingStatus(activeRecId);
+        if (cancelled) return;
         setCurrentRecording(meta);
         onUpdateRecording?.(meta);
 
-        if (meta.status === 'ready') {
-          clearInterval(interval);
-          setIsLoadingTranscript(true);
-          const trData = await getRecordingTranscript(meta.recording_id);
-          setTranscriptChunks(trData.chunks || []);
-          setIsLoadingTranscript(false);
-        } else if (meta.status === 'failed') {
+        if (meta.status === 'ready' || meta.status === 'failed') {
           clearInterval(interval);
         }
       } catch (err) {
@@ -161,8 +190,11 @@ export default function RecordingWorkspacePage({
       }
     }, 2500);
 
-    return () => clearInterval(interval);
-  }, [currentRecording]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [activeRecId, activeRecStatus]);
 
   const handleSelectLayout = useCallback((mode) => {
     setLayoutMode(mode);
@@ -489,6 +521,8 @@ export default function RecordingWorkspacePage({
             currentTime={currentTime}
             onSeek={handleSeek}
             isLoading={isLoadingTranscript}
+            error={transcriptError}
+            onRetry={() => loadTranscript(id, true)}
           />
         </div>
       </div>

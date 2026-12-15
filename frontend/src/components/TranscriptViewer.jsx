@@ -1,5 +1,5 @@
 import React, { useRef, useEffect, useState, useCallback } from 'react';
-import { FileText, Loader2, LocateFixed } from 'lucide-react';
+import { FileText, Loader2, LocateFixed, AlertTriangle, RefreshCw } from 'lucide-react';
 import EmptyState from './EmptyState';
 import { getTranscriptAutoFollowPreference } from '../utils/preferences';
 
@@ -12,7 +12,7 @@ function formatTime(seconds) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoading }) {
+export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoading, error = '', onRetry = null }) {
   const autoFollowEnabled = getTranscriptAutoFollowPreference();
   const scrollContainerRef = useRef(null);
   const activeRef = useRef(null);
@@ -111,7 +111,26 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
           </div>
         )}
 
-        {!isLoading && chunks.length === 0 && (
+        {!isLoading && error && (
+          <div style={{ padding: 'var(--space-4)', display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+            <div className="alert alert-danger">
+              <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div className="alert-body">
+                <p className="alert-title">Could not load transcript</p>
+                <p className="alert-message">{error}</p>
+              </div>
+            </div>
+            {onRetry && (
+              <div>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onRetry}>
+                  <RefreshCw size={12} /> Retry Loading Transcript
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!isLoading && !error && chunks.length === 0 && (
           <EmptyState
             icon={<FileText size={20} />}
             title="No transcript yet"
@@ -119,7 +138,7 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
           />
         )}
 
-        {!isLoading && chunks.map((chunk, i) => {
+        {!isLoading && !error && chunks.map((chunk, i) => {
           const isActive = i === activeIndex;
           return (
             <div

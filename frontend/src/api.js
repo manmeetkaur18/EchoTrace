@@ -337,18 +337,18 @@ export async function resetPasswordWithToken(token, newPassword) {
   return await res.json();
 }
 
-const CHUNKED_UPLOAD_THRESHOLD_BYTES = 75 * 1024 * 1024; // 75 MB single-stream cutoff (under 100 MB proxy cap)
-const DEFAULT_CHUNK_SIZE_BYTES = 16 * 1024 * 1024; // 16 MB chunks reduce HTTP round-trips by 2x
-const MAX_UPLOAD_CONCURRENCY = 2; // 2 concurrent streams pipeline WAN latency without thrashing mobile/disk I/O
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 15 * 1024 * 1024; // 15 MB single-stream cutoff (safe across mobile + Cloudflare 100s timeout)
+const DEFAULT_CHUNK_SIZE_BYTES = 6 * 1024 * 1024; // 6 MB chunks keep Render 512 MB RAM safe and avoid proxy request timeouts
+const MAX_UPLOAD_CONCURRENCY = 2; // 2 concurrent streams balance WAN RTT pipelining with memory/disk safety
 
 function resolveAdaptiveUploadStrategy(fileSize) {
   const conn = typeof navigator !== 'undefined' ? navigator.connection || navigator.mozConnection || navigator.webkitConnection : null;
   const eff = conn?.effectiveType || '';
   if (eff === 'slow-2g' || eff === '2g') {
-    return { chunkSizeBytes: 4 * 1024 * 1024, concurrency: 2 };
+    return { chunkSizeBytes: 3 * 1024 * 1024, concurrency: 1 };
   }
-  if (eff === '3g' || fileSize <= 96 * 1024 * 1024) {
-    return { chunkSizeBytes: 8 * 1024 * 1024, concurrency: eff === '3g' ? 2 : MAX_UPLOAD_CONCURRENCY };
+  if (eff === '3g' || fileSize <= 40 * 1024 * 1024) {
+    return { chunkSizeBytes: 5 * 1024 * 1024, concurrency: eff === '3g' ? 1 : MAX_UPLOAD_CONCURRENCY };
   }
   return { chunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES, concurrency: MAX_UPLOAD_CONCURRENCY };
 }
@@ -358,7 +358,7 @@ function _sendFormDataXhr({ url, formData, onProgressBytes, signal }) {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url, true);
     xhr.withCredentials = true;
-    xhr.timeout = 120000; // 2 minute safety timeout per upload request / chunk
+    xhr.timeout = 180000; // 3 minute safety timeout per upload request / chunk (handles slower mobile/broadband uplinks)
 
     const token = getStoredAuthToken();
     if (token) {
@@ -486,25 +486,41 @@ export async function uploadMediaFile(file, { onProgress, signal } = {}) {
   };
 
   if (file.size <= CHUNKED_UPLOAD_THRESHOLD_BYTES) {
-    const formData = new FormData();
-    formData.append('file', file);
-    const result = await _sendFormDataXhr({
-      url: `${API_BASE_URL}/media/upload?async_process=true`,
-      formData,
-      signal,
-      onProgressBytes: (loaded, total) => {
-        const effectiveTotal = total > 0 ? total : file.size;
-        const scaled = effectiveTotal > 0 ? Math.round((loaded / effectiveTotal) * file.size) : loaded;
-        emitProgress(Math.min(file.size - 1, scaled), 'uploading');
-      },
-    });
-    emitProgress(file.size, 'upload_completed');
-    return result;
+    let attempt = 0;
+    while (true) {
+      try {
+        const formData = new FormData();
+        formData.append('file', file);
+        const result = await _sendFormDataXhr({
+          url: `${API_BASE_URL}/media/upload?async_process=true`,
+          formData,
+          signal,
+          onProgressBytes: (loaded, total) => {
+            const effectiveTotal = total > 0 ? total : file.size;
+            const scaled = effectiveTotal > 0 ? Math.round((loaded / effectiveTotal) * file.size) : loaded;
+            emitProgress(Math.min(file.size - 1, scaled), 'uploading');
+          },
+        });
+        emitProgress(file.size, 'upload_completed');
+        return result;
+      } catch (err) {
+        const retryable =
+          !err?.isAborted &&
+          (err?.isNetworkError || (err?.status >= 502 && err?.status <= 524));
+        if (retryable && attempt < 2) {
+          attempt += 1;
+          await new Promise((r) => setTimeout(r, 1500 * attempt));
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   const { chunkSizeBytes, concurrency } = resolveAdaptiveUploadStrategy(file.size);
 
-  // Multi-part concurrent chunked upload for large files (> 24 MB)
+  // Multi-part concurrent chunked upload for large files (> 15 MB)
+  // Uses a 90s timeout on init so Render free-tier cold-start spin-up (50-60s) wakes cleanly.
   const initRes = await authFetch(`${API_BASE_URL}/media/upload/init`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -513,6 +529,7 @@ export async function uploadMediaFile(file, { onProgress, signal } = {}) {
       file_size: file.size,
       chunk_size: chunkSizeBytes,
     }),
+    timeoutMs: 90000,
     signal,
   });
   if (!initRes.ok) {
