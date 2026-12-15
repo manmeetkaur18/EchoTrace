@@ -43,6 +43,7 @@ def process_single_job(job: Dict[str, Any]) -> None:
         run_ingestion_background,
         run_transcript_ingestion_background,
         run_url_ingestion_background,
+        run_youtube_supadata_background,
     )
     from app.services.url_providers import URLSourceError, cleanup_ytdlp_staging_dir
 
@@ -52,8 +53,18 @@ def process_single_job(job: Dict[str, Any]) -> None:
     payload = job.get("payload") or {}
 
     logger.info("Worker processing job '%s' (type=%s, attempt=%s/%s)...", job_id, job_type, job.get("attempts"), job.get("max_attempts"))
-    initial_stage = "url_validated" if job_type == "url_ingest" else ("upload_completed" if job_type == "file_ingest" else "queued")
-    initial_detail = "Upload completed — starting background processing..." if job_type == "file_ingest" else ("URL validated..." if job_type == "url_ingest" else "Starting worker task...")
+    if job_type == "url_ingest":
+        initial_stage = "url_validated"
+        initial_detail = "URL validated..."
+    elif job_type == "youtube_transcript":
+        initial_stage = "fetching_transcript"
+        initial_detail = "Fetching transcript..."
+    elif job_type == "file_ingest":
+        initial_stage = "upload_completed"
+        initial_detail = "Upload completed — starting background processing..."
+    else:
+        initial_stage = "queued"
+        initial_detail = "Starting worker task..."
     update_job_progress(job_id, stage=initial_stage, stage_detail=initial_detail)
 
     try:
@@ -66,6 +77,15 @@ def process_single_job(job: Dict[str, Any]) -> None:
             )
             cleanup_ytdlp_staging_dir(recording_id)
             complete_job(job_id)
+        elif job_type == "youtube_transcript":
+            run_youtube_supadata_background(
+                recording_id=recording_id,
+                url=str(payload["url"]),
+                expected_duration_seconds=payload.get("duration_seconds"),
+                supadata_job_id=payload.get("supadata_job_id"),
+                job_id=job_id,
+                raise_on_error=True,
+            )
         elif job_type == "file_ingest":
             run_ingestion_background(
                 recording_id=recording_id,
@@ -99,8 +119,9 @@ def process_single_job(job: Dict[str, Any]) -> None:
             logger.warning("Job '%s' hit a transient failure (%s); queued for resumable retry.", job_id, exc)
             return
 
-        if job_type == "url_ingest":
-            cleanup_ytdlp_staging_dir(recording_id)
+        if job_type in ("url_ingest", "youtube_transcript"):
+            if job_type == "url_ingest":
+                cleanup_ytdlp_staging_dir(recording_id)
             enriched_title = None
             enriched_thumb = None
             enriched_dur = None

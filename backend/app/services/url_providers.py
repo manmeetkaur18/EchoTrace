@@ -845,90 +845,20 @@ def fetch_authorized_youtube_captions(
     return res.get("transcript") if res.get("status") == "ok" else None
 
 
-def fetch_supadata_transcript(url: str) -> Optional[Dict[str, Any]]:
+def fetch_supadata_transcript(url: str, expected_duration_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """
-    Optional managed YouTube/web transcript API client (Supadata REST API).
-    Active ONLY when SUPADATA_API_KEY is configured in environment variables
-    (no scraping or proxy rotation inside EchoTrace; free tier is 100 requests/month).
-    Returns EchoTrace's normalized {text, segments, ...} dictionary cleanly or None if unavailable.
+    Compatibility wrapper calling `supadata_service.retrieve_supadata_youtube_transcript`
+    with native free-tier caption enforcement (`mode=native`).
     """
-    api_key = os.getenv("SUPADATA_API_KEY", "").strip()
-    if not api_key or not url:
-        return None
+    from app.services.supadata_service import retrieve_supadata_youtube_transcript
 
-    endpoint = f"https://api.supadata.ai/v1/transcript?url={quote(url, safe='')}&text=false"
-    try:
-        with httpx.Client(trust_env=False, timeout=20.0) as client:
-            resp = client.get(
-                endpoint,
-                headers={"x-api-key": api_key, "Accept": "application/json"},
-            )
-    except Exception as exc:
-        logger.warning("Optional Supadata transcript lookup failed (%s).", type(exc).__name__)
-        return None
-
-    if resp.status_code != 200:
-        logger.info("Optional Supadata transcript API returned HTTP %s.", resp.status_code)
-        return None
-
-    try:
-        payload = resp.json()
-    except Exception:
-        return None
-
-    raw_content = (payload or {}).get("content")
-    segments: List[Dict[str, Any]] = []
-    text_parts: List[str] = []
-
-    if isinstance(raw_content, list):
-        for idx, item in enumerate(raw_content):
-            if not isinstance(item, dict):
-                continue
-            seg_text = str(item.get("text") or "").strip()
-            if not seg_text:
-                continue
-            start_ms = float(item.get("offset") or 0.0)
-            dur_ms = float(item.get("duration") or 0.0)
-            start_sec = round(max(0.0, start_ms / 1000.0), 2)
-            end_sec = round(max(start_sec + 0.5, (start_ms + max(dur_ms, 500.0)) / 1000.0), 2)
-            segments.append(
-                {
-                    "id": len(segments),
-                    "start": start_sec,
-                    "end": end_sec,
-                    "text": seg_text,
-                }
-            )
-            text_parts.append(seg_text)
-    elif isinstance(raw_content, str) and raw_content.strip():
-        from app.services.transcript_import_service import parse_imported_transcript
-
-        return parse_imported_transcript(raw_content.strip(), filename="supadata.txt")
-
-    if not segments:
-        return None
-
-    total_duration = max(float(s["end"]) for s in segments)
-    max_duration = float(get_max_video_duration_seconds())
-    if total_duration > max_duration:
-        max_hours = max_duration / 3600.0
-        label = (
-            f"{max_hours:.0f} hours ({int(max_duration):,} seconds)"
-            if max_hours.is_integer()
-            else f"{int(max_duration // 60)} minutes"
-        )
-        raise URLSourceError(
-            f"Media duration exceeds the maximum allowed limit of {label}.",
-            availability=AVAILABILITY_UNSUPPORTED,
-            retryable=False,
-        )
-
-    return {
-        "text": " ".join(text_parts),
-        "segments": segments,
-        "language": str(payload.get("lang") or "en"),
-        "provider": "supadata",
-    }
+    res = retrieve_supadata_youtube_transcript(
+        url=url,
+        expected_duration_seconds=expected_duration_seconds,
+    )
+    if res.get("status") == "completed":
+        return res.get("transcript")
+    return None
 
 
 # ---------------------------------------------------------
@@ -1772,6 +1702,60 @@ class URLSourceResolver:
                     availability=src_err.availability,
                     reason=str(src_err),
                 )
+
+        if platform == "youtube" and (bool(os.getenv("SUPADATA_API_KEY", "").strip()) or is_youtube_cloud_download_disabled()):
+            vid = url_ingestion_service.extract_youtube_video_id(safe_url)
+            if vid:
+                try:
+                    official = fetch_official_youtube_metadata(vid)
+                except URLSourceError as src_err:
+                    return SourceMetadata(
+                        url=safe_url,
+                        provider="youtube_data_api",
+                        platform="youtube",
+                        availability=src_err.availability,
+                        reason=str(src_err),
+                    )
+                if official is not None and official.availability == AVAILABILITY_ACCESS_RESTRICTED:
+                    return SourceMetadata(
+                        url=safe_url,
+                        provider=official.provider,
+                        platform="youtube",
+                        availability=AVAILABILITY_ACCESS_RESTRICTED,
+                        reason=official.reason or "This youtube video is private or unavailable.",
+                    )
+                if bool(os.getenv("SUPADATA_API_KEY", "").strip()):
+                    return SourceMetadata(
+                        url=safe_url,
+                        provider="supadata",
+                        platform="youtube",
+                        availability=AVAILABILITY_SUPPORTED,
+                        title=official.title if official else None,
+                        thumbnail_url=official.thumbnail_url if official else None,
+                        uploader=official.uploader if official else None,
+                        duration_seconds=official.duration_seconds if official else None,
+                        media_type="transcript",
+                        is_live=False,
+                        reason=None,
+                    )
+                if official is not None:
+                    return SourceMetadata(
+                        url=safe_url,
+                        provider=official.provider,
+                        platform="youtube",
+                        availability=AVAILABILITY_SERVER_BLOCKED,
+                        title=official.title,
+                        thumbnail_url=official.thumbnail_url,
+                        uploader=official.uploader,
+                        duration_seconds=official.duration_seconds,
+                        media_type="video",
+                        is_live=False,
+                        reason=(
+                            "YouTube restricts automated server downloads from this cloud host. Playback uses the embedded "
+                            "YouTube player; authorized captions work for videos you manage via Google OAuth, and other videos "
+                            "use Import Transcript (.srt, .vtt, or pasted text) or Upload Video File."
+                        ),
+                    )
 
         try:
             if isinstance(provider, PodcastProvider):

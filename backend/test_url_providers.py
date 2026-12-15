@@ -817,7 +817,8 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
         supa_client.__enter__.return_value.get.return_value = supadata_resp
         with (
             patch.dict("os.environ", {"SUPADATA_API_KEY": "supa-test-key"}, clear=False),
-            patch("app.services.url_providers.httpx.Client", return_value=supa_client),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.supadata_service.httpx.Client", return_value=supa_client),
         ):
             parsed_supa = url_providers.fetch_supadata_transcript("https://www.youtube.com/watch?v=v9AHBtbk-E0")
         self.assertIsNotNone(parsed_supa)
@@ -1027,6 +1028,199 @@ class TestURLAPIIntegrationAndEndToEndRAG(unittest.TestCase):
             self.assertEqual(disc.status_code, status.HTTP_200_OK)
             self.assertTrue(disc.json()["disconnected"])
             self.assertFalse(self.client.get("/api/auth/youtube/status").json()["connected"])
+
+    def test_supadata_free_tier_async_jobs_errors_and_routing(self):
+        """Covers Supadata mode=native, ms conversion, 206 budget guard, 202 async jobId polling, HTTP 402/403/404/429/5xx, and YouTube routing."""
+        import httpx as _httpx
+        from app import worker
+        from app.services import job_queue_service, supadata_service
+
+        # 1. Verify mode=native + ms->seconds conversion + lang + empty content rejection
+        ok_resp = MagicMock(
+            status_code=200,
+            json=lambda: {
+                "lang": "es",
+                "availableLangs": ["es", "en"],
+                "content": [
+                    {"text": "Hola mundo", "offset": 12500, "duration": 4200},
+                    {"text": "Seguimos aqui", "offset": 16700, "duration": 3300},
+                ],
+            },
+        )
+        c_ok = MagicMock()
+        c_ok.__enter__.return_value.get.return_value = ok_resp
+        with (
+            patch.dict("os.environ", {"SUPADATA_API_KEY": "sd_test_key_secret"}, clear=False),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.supadata_service.httpx.Client", return_value=c_ok),
+        ):
+            res_ok = supadata_service.retrieve_supadata_youtube_transcript("https://youtu.be/MOS-l00gUek")
+        self.assertEqual(res_ok["status"], "completed")
+        self.assertEqual(res_ok["language"], "es")
+        self.assertEqual(res_ok["transcript"]["segments"][0]["start"], 12.5)
+        self.assertEqual(res_ok["transcript"]["segments"][0]["end"], 16.7)
+        self.assertEqual(supadata_service.get_supadata_monthly_credits_used(db_path=self.db_path), 1)
+        call_kwargs = c_ok.__enter__.return_value.get.call_args.kwargs
+        self.assertEqual(call_kwargs["params"]["mode"], "native")
+        self.assertEqual(call_kwargs["headers"]["x-api-key"], "sd_test_key_secret")
+
+        # Empty response never marks completed
+        empty_resp = MagicMock(status_code=200, json=lambda: {"lang": "en", "content": []})
+        c_empty = MagicMock()
+        c_empty.__enter__.return_value.get.return_value = empty_resp
+        with (
+            patch.dict("os.environ", {"SUPADATA_API_KEY": "sd_test_key_secret"}, clear=False),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.supadata_service.httpx.Client", return_value=c_empty),
+        ):
+            res_empty = supadata_service.retrieve_supadata_youtube_transcript("https://youtu.be/MOS-l00gUek")
+        self.assertEqual(res_empty["status"], "no_captions")
+
+        # 2. HTTP 206 -> never triggers AI generation by default OR when > remaining free budget
+        resp_206 = MagicMock(status_code=206, json=lambda: {"error": "transcript-unavailable"})
+        c_206 = MagicMock()
+        c_206.__enter__.return_value.get.return_value = resp_206
+        with (
+            patch.dict("os.environ", {"SUPADATA_API_KEY": "sd_test_key_secret", "SUPADATA_ALLOW_AI_GENERATE": "true", "SUPADATA_FREE_CREDIT_BUDGET": "100"}, clear=False),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.supadata_service.httpx.Client", return_value=c_206),
+        ):
+            # 60-minute video -> 120 credits > remaining free budget -> blocked before AI generation
+            res_206 = supadata_service.retrieve_supadata_youtube_transcript(
+                "https://youtu.be/i7l_wSgTOP0",
+                expected_duration_seconds=3600.0,
+            )
+        self.assertEqual(res_206["status"], "no_captions")
+        self.assertIn("budget", res_206["reason"].lower())
+        # Must only have made the initial mode=native call, never a second mode=generate call
+        self.assertEqual(c_206.__enter__.return_value.get.call_count, 1)
+
+        # 3. Separate status handling for 402, 403, 404, 429 (quota vs rate limit), 5xx, timeout
+        for code, payload_json, expected_status, expected_retryable in [
+            (402, {"error": "upgrade-required"}, "insufficient_credits", False),
+            (403, {"error": "forbidden"}, "access_restricted", False),
+            (404, {"error": "not-found"}, "unavailable", False),
+            (429, {"error": "limit-exceeded", "upgradeUrl": "https://dash.supadata.ai/billing"}, "insufficient_credits", False),
+            (429, {"error": "limit-exceeded", "message": "Too many requests"}, "rate_limited", True),
+            (502, {"message": "Bad Gateway"}, "provider_error", True),
+        ]:
+            mock_r = MagicMock(status_code=code, json=lambda p=payload_json: p)
+            c_err = MagicMock()
+            c_err.__enter__.return_value.get.return_value = mock_r
+            with (
+                self.subTest(http_code=code, expected=expected_status),
+                patch.dict("os.environ", {"SUPADATA_API_KEY": "sd_test_key_secret", "SUPADATA_FREE_CREDIT_BUDGET": "100"}, clear=False),
+                patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+                patch("app.services.supadata_service.httpx.Client", return_value=c_err),
+                patch("app.services.supadata_service.time.sleep"),
+            ):
+                out = supadata_service.retrieve_supadata_youtube_transcript("https://youtu.be/v9AHBtbk-E0")
+                self.assertEqual(out["status"], expected_status)
+                self.assertEqual(out["retryable"], expected_retryable)
+
+        c_timeout = MagicMock()
+        c_timeout.__enter__.return_value.get.side_effect = _httpx.TimeoutException("timed out")
+        with (
+            patch.dict("os.environ", {"SUPADATA_API_KEY": "sd_test_key_secret"}, clear=False),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.supadata_service.httpx.Client", return_value=c_timeout),
+            patch("app.services.supadata_service.time.sleep"),
+        ):
+            out_to = supadata_service.retrieve_supadata_youtube_transcript("https://youtu.be/v9AHBtbk-E0")
+        self.assertEqual(out_to["status"], "timeout")
+        self.assertTrue(out_to["retryable"])
+
+        # 4. Async 202 jobId polling + Render restart resume + ChromaDB indexing + Ask AI & Search + routing before yt-dlp
+        chroma_client = chromadb.PersistentClient(path=str(self.chroma_dir))
+        test_col = chroma_client.get_or_create_collection(
+            name="echotrace_supadata_e2e",
+            metadata={"hnsw:space": "cosine"},
+        )
+        fake_vec = [0.07] * 768
+        official_meta = url_providers.SourceMetadata(
+            url="https://www.youtube.com/watch?v=MOS-l00gUek",
+            provider="youtube_oembed",
+            platform="youtube",
+            availability=AVAILABILITY_SUPPORTED,
+            title="Verified Supadata YouTube Talk",
+            uploader="Speaker",
+            thumbnail_url="https://i.ytimg.com/vi/MOS-l00gUek/hqdefault.jpg",
+            duration_seconds=300.0,
+        )
+        resp_202 = MagicMock(status_code=202, json=lambda: {"jobId": "supa-job-async-1"})
+        resp_queued = MagicMock(status_code=200, json=lambda: {"status": "queued"})
+        resp_done = MagicMock(
+            status_code=200,
+            json=lambda: {
+                "status": "completed",
+                "result": {
+                    "lang": "en",
+                    "content": [{"text": "Supadata async jobId preserves exact timestamps.", "offset": 5000, "duration": 4000}],
+                },
+            },
+        )
+        c_async = MagicMock()
+        c_async.__enter__.return_value.get.side_effect = [resp_202, resp_queued, resp_done]
+
+        with (
+            patch.dict("os.environ", {"SUPADATA_API_KEY": "sd_test_key_secret"}, clear=False),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=MOS-l00gUek"),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=official_meta),
+            patch("app.api.media.find_recording_by_source_url", return_value=None),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.services.pipeline_service.embed_document", return_value=fake_vec),
+            patch("app.services.vector_store_service.get_vector_collection", return_value=test_col),
+            patch("app.services.retrieval_service.get_vector_collection", return_value=test_col),
+            patch("app.services.supadata_service.httpx.Client", return_value=c_async),
+            patch("app.services.supadata_service.time.sleep"),
+            patch("subprocess.run") as mock_ytdlp_never_called,
+        ):
+            preview = URLSourceResolver().inspect_url("https://youtu.be/MOS-l00gUek").to_preview_dict()
+            self.assertTrue(preview["supported"])
+            self.assertEqual(preview["provider"], "supadata")
+            mock_ytdlp_never_called.assert_not_called()
+
+            post_r = self.client.post("/media/url?async_process=true", json={"url": "https://youtu.be/MOS-l00gUek"})
+            self.assertEqual(post_r.status_code, status.HTTP_202_ACCEPTED, msg=post_r.text)
+            pdata = post_r.json()
+            self.assertEqual(pdata["processing_stage"], "fetching_transcript")
+            mock_ytdlp_never_called.assert_not_called()
+
+            claimed = job_queue_service.claim_next_job("worker-supa-async", db_path=self.db_path)
+            self.assertEqual(claimed["job_type"], "youtube_transcript")
+            worker.process_single_job(claimed)
+
+            saved_job = job_queue_service.get_job(claimed["job_id"], db_path=self.db_path)
+            self.assertEqual(saved_job["status"], "completed")
+            self.assertEqual(saved_job["payload"]["supadata_job_id"], "supa-job-async-1")
+
+            st_final = self.client.get(f"/media/{pdata['recording_id']}/status").json()
+            self.assertEqual(st_final["status"], "ready")
+            self.assertEqual(st_final["chunk_count"], 1)
+
+            # Verify Ask AI & Search work cleanly on Supadata transcript
+            with (
+                patch("app.routers.rag.list_recordings_meta", side_effect=lambda **kw: media_service.list_recordings_meta(**kw, db_path=self.db_path)),
+                patch("app.routers.rag.get_recording_transcript_chunks", side_effect=lambda rid: media_service.get_recording_transcript_chunks(rid, db_path=self.db_path, collection=test_col)),
+                patch("app.routers.rag.search_transcript_chunks", return_value=[]),
+            ):
+                srch = self.client.post("/api/rag/search", json={"query": "exact timestamps", "recording_id": pdata["recording_id"], "top_k": 5})
+                self.assertEqual(srch.status_code, status.HTTP_200_OK)
+                self.assertEqual(srch.json()["total"], 1)
+                self.assertEqual(srch.json()["results"][0]["start"], 5.0)
+
+            with (
+                patch("app.routers.rag.get_recording_transcript_chunks", side_effect=lambda rid: media_service.get_recording_transcript_chunks(rid, db_path=self.db_path, collection=test_col)),
+                patch("app.routers.rag.get_qa_history", return_value=[]),
+                patch("app.routers.rag.save_qa_entry", return_value={"id": "hist-supa-1"}),
+                patch("app.routers.rag.answer_query", return_value={"query": "What preserves timestamps?", "answer": "Supadata async jobId preserves exact timestamps.", "has_evidence": True, "sources": [{"chunk_id": "c0", "recording_id": pdata["recording_id"], "chunk_index": 0, "start": 5.0, "end": 9.0, "timestamp_range": "00:05–00:09", "text": "Supadata async jobId preserves exact timestamps.", "distance": 0.12}]}),
+            ):
+                ask = self.client.post("/api/rag/ask", json={"query": "What preserves timestamps?", "recording_id": pdata["recording_id"]})
+                self.assertEqual(ask.status_code, status.HTTP_200_OK)
+                self.assertTrue(ask.json()["has_evidence"])
 
 
 if __name__ == "__main__":

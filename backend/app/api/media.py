@@ -10,9 +10,12 @@ from starlette.concurrency import run_in_threadpool
 from app.dependencies.auth import get_current_user, get_optional_current_user, require_owned_recording
 from app.services.auth_service import create_stream_token, verify_stream_token
 from app.services.job_queue_service import (
+    complete_job,
     compute_stage_progress,
     enqueue_job,
+    fail_job,
     get_job,
+    update_job_payload,
     update_job_progress,
 )
 
@@ -166,7 +169,9 @@ _STAGE_PROGRESS_PERCENT = {
     "metadata_retrieved": 22,
     "fetching_metadata": 22,
     "fetching_video": 22,
-    "transcript_available": 45,
+    "fetching_transcript": 18,
+    "processing_transcript": 55,
+    "transcript_available": 55,
     "waiting_for_transcript": 30,
     "downloading_media": 28,
     "downloading": 28,
@@ -176,9 +181,9 @@ _STAGE_PROGRESS_PERCENT = {
     "chunking_transcript": 85,
     "generating_results": 86,
     "generating_transcript": 86,
-    "indexing_transcript": 95,
+    "indexing_transcript": 92,
     "generating_embeddings": 86,
-    "indexing": 97,
+    "indexing": 92,
     "ready": 100,
     "completed": 100,
 }
@@ -231,11 +236,18 @@ def _is_recording_retryable(meta: Dict[str, Any]) -> bool:
         "confirm you're not a bot",
         "private or unavailable",
         "private, restricted",
+        "private, age/region-restricted",
+        "could not be found or is unavailable",
         "drm-protected",
         "unsupported url",
         "not a supported",
         "exceeds the maximum allowed limit",
         "youtube downloading is restricted",
+        "credits or plan limits are exhausted",
+        "monthly free quota",
+        "credit budget",
+        "api authentication failed",
+        "no native youtube captions",
     )
     return not any(term in err_low for term in non_retryable_terms)
 
@@ -360,6 +372,147 @@ def run_ingestion_background(
             status="failed",
             processing_stage="failed",
             error_message=safe_msg,
+        )
+
+
+def run_youtube_supadata_background(
+    recording_id: str,
+    url: str,
+    expected_duration_seconds: Optional[float] = None,
+    supadata_job_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    raise_on_error: bool = False,
+) -> None:
+    """
+    Retrieves a YouTube transcript cleanly through Supadata (`mode=native` + async `jobId` polling),
+    reuses the EchoTrace chunking/embedding/ChromaDB pipeline, and handles fallback cleanly.
+    """
+    from app.services.supadata_service import retrieve_supadata_youtube_transcript
+    from app.services.url_providers import (
+        AVAILABILITY_ACCESS_RESTRICTED,
+        AVAILABILITY_TEMPORARILY_UNAVAILABLE,
+        AVAILABILITY_UNSUPPORTED,
+        URLSourceError,
+    )
+
+    detail_cb = _make_detail_updater(recording_id)
+    stage_cb = _make_stage_updater(recording_id)
+
+    def _on_job_created(sid: str) -> None:
+        if job_id:
+            update_job_payload(job_id, {"supadata_job_id": sid})
+            update_job_progress(
+                job_id,
+                stage="fetching_transcript",
+                progress_percent=22,
+                stage_detail=f"Fetching transcript from Supadata (job {sid[:8]}...)...",
+            )
+
+    def _on_poll_tick(sid: str, attempt: int) -> None:
+        if job_id:
+            pct = min(48, 22 + attempt * 2)
+            update_job_progress(
+                job_id,
+                stage="fetching_transcript",
+                progress_percent=pct,
+                stage_detail=f"Waiting for Supadata transcript ({sid[:8]}, check #{attempt})...",
+            )
+
+    try:
+        stage_cb("fetching_transcript")
+        detail_cb("fetching_transcript", 18, "Fetching transcript via Supadata...")
+        res = retrieve_supadata_youtube_transcript(
+            url=url,
+            expected_duration_seconds=expected_duration_seconds,
+            existing_job_id=supadata_job_id,
+            on_job_created=_on_job_created,
+            on_poll_tick=_on_poll_tick,
+        )
+        status_code = res.get("status")
+
+        if status_code == "completed" and res.get("transcript"):
+            parsed_tr = res["transcript"]
+            stage_cb("processing_transcript")
+            detail_cb("processing_transcript", 55, "Processing transcript segments...")
+            segments = parsed_tr.get("segments") or []
+            derived_dur = round(max((float(s["end"]) for s in segments), default=0.0), 2)
+
+            outcome = ingest_recording(
+                recording_id=recording_id,
+                existing_transcript=parsed_tr,
+                progress_callback=stage_cb,
+                detail_callback=detail_cb,
+                result_stage="indexing_transcript",
+            )
+            upsert_recording_meta(
+                recording_id=recording_id,
+                saved_filename=f"{recording_id}.transcript",
+                media_type="transcript",
+                file_size=len((parsed_tr.get("text") or "").encode("utf-8", errors="ignore")),
+                status="ready",
+                processing_stage="ready",
+                duration_seconds=outcome.get("duration_seconds") or derived_dur or expected_duration_seconds,
+                chunk_count=outcome.get("chunk_count", 0),
+                platform="youtube",
+                clear_error=True,
+            )
+            if job_id:
+                complete_job(job_id)
+            logger.info("Supadata YouTube transcript ingestion completed cleanly for '%s'.", recording_id)
+            return
+
+        if status_code in ("no_captions", "insufficient_credits", "not_configured"):
+            msg = str(res.get("reason") or "Captions are unavailable for this video.")
+            upsert_recording_meta(
+                recording_id=recording_id,
+                media_type="youtube",
+                platform="youtube",
+                status="waiting_for_transcript",
+                processing_stage="waiting_for_transcript",
+                error_message=msg,
+            )
+            if job_id:
+                complete_job(job_id, stage_detail="Waiting for transcript")
+            return
+
+        if status_code in ("access_restricted", "unavailable"):
+            err = URLSourceError(
+                str(res.get("reason") or "This video is private or unavailable."),
+                availability=AVAILABILITY_ACCESS_RESTRICTED,
+                retryable=False,
+            )
+            if raise_on_error:
+                raise err
+            upsert_recording_meta(
+                recording_id=recording_id,
+                status="failed",
+                processing_stage="failed",
+                error_message=sanitize_error_message(err),
+            )
+            return
+
+        err = URLSourceError(
+            str(res.get("reason") or "Supadata transcript request failed."),
+            availability=AVAILABILITY_TEMPORARILY_UNAVAILABLE if res.get("retryable") else AVAILABILITY_UNSUPPORTED,
+            retryable=bool(res.get("retryable", False)),
+        )
+        if raise_on_error:
+            raise err
+        upsert_recording_meta(
+            recording_id=recording_id,
+            status="failed",
+            processing_stage="failed",
+            error_message=sanitize_error_message(err),
+        )
+    except Exception as exc:
+        logger.error("Supadata transcript job failed for recording '%s': %s", recording_id, exc, exc_info=True)
+        if raise_on_error:
+            raise
+        upsert_recording_meta(
+            recording_id=recording_id,
+            status="failed",
+            processing_stage="failed",
+            error_message=sanitize_error_message(exc),
         )
 
 
@@ -929,7 +1082,68 @@ async def ingest_url_endpoint(
         cloud_blocked = await run_in_threadpool(is_youtube_cloud_download_disabled)
         supadata_configured = bool(os.getenv("SUPADATA_API_KEY", "").strip())
 
-        if payload.embed_only or (cloud_blocked and not supadata_configured):
+        if supadata_configured and not payload.embed_only:
+            resolved_title = (official.title if official and official.title else None) or safe_url
+            upsert_recording_meta(
+                recording_id=rec_id,
+                original_filename=resolved_title,
+                saved_filename=f"{rec_id}.transcript",
+                media_type="transcript",
+                file_size=0,
+                status="processing",
+                processing_stage="fetching_transcript",
+                duration_seconds=official.duration_seconds if official else None,
+                chunk_count=0,
+                source_url=safe_url,
+                thumbnail_url=official.thumbnail_url if official else None,
+                platform="youtube",
+                owner_user_id=current_user["id"],
+                clear_error=True,
+            )
+            if async_process:
+                enqueue_job(
+                    recording_id=rec_id,
+                    job_type="youtube_transcript",
+                    payload={
+                        "url": safe_url,
+                        "video_id": vid,
+                        "duration_seconds": official.duration_seconds if official else None,
+                        "supadata_job_id": None,
+                    },
+                    user_id=current_user["id"],
+                    stage="fetching_transcript",
+                    progress_percent=18,
+                    stage_detail="Fetching transcript via Supadata...",
+                    max_attempts=2,
+                )
+            else:
+                await run_in_threadpool(
+                    run_youtube_supadata_background,
+                    rec_id,
+                    safe_url,
+                    official.duration_seconds if official else None,
+                )
+
+            meta = get_recording_meta(rec_id)
+            merged = _merge_job_fields(
+                meta or {"recording_id": rec_id, "status": "processing", "processing_stage": "fetching_transcript"}
+            )
+            cur_status = meta.get("status", "processing") if meta else "processing"
+            cur_stage = merged["effective_stage"] or "fetching_transcript"
+            return {
+                "success": True,
+                "job_id": rec_id,
+                "recording_id": rec_id,
+                "media_type": meta.get("media_type", "transcript") if meta else "transcript",
+                "message": "Fetching YouTube transcript via Supadata.",
+                "status": cur_status,
+                "processing_stage": cur_stage,
+                "stage_detail": merged["stage_detail"],
+                "progress_percent": merged["progress_percent"],
+                "deduplicated": False,
+            }
+
+        if payload.embed_only or cloud_blocked:
             resolved_title = (official.title if official and official.title else None) or safe_url
             waiting_msg = (
                 captions_res.get("reason")
@@ -1264,6 +1478,53 @@ async def retry_recording_endpoint(
                 "or the media violates format/duration restrictions. Use Import Transcript or upload the file directly."
             ),
         )
+
+    from app.services.url_ingestion_service import extract_youtube_video_id
+
+    yt_vid = extract_youtube_video_id(retry_url)
+    supadata_configured = bool(os.getenv("SUPADATA_API_KEY", "").strip())
+
+    if yt_vid and supadata_configured:
+        prev_job = get_job(clean_id)
+        prev_supa_job_id = (prev_job.get("payload") or {}).get("supadata_job_id") if prev_job else None
+        upsert_recording_meta(
+            recording_id=clean_id,
+            status="processing",
+            processing_stage="fetching_transcript",
+            source_url=retry_url,
+            clear_error=True,
+        )
+        if async_process:
+            enqueue_job(
+                recording_id=clean_id,
+                job_type="youtube_transcript",
+                payload={
+                    "url": retry_url,
+                    "video_id": yt_vid,
+                    "duration_seconds": meta.get("duration_seconds"),
+                    "supadata_job_id": prev_supa_job_id,
+                },
+                user_id=current_user["id"],
+                stage="fetching_transcript",
+                progress_percent=18,
+                stage_detail="Retrying YouTube transcript retrieval via Supadata...",
+                max_attempts=2,
+            )
+        else:
+            await run_in_threadpool(
+                run_youtube_supadata_background,
+                clean_id,
+                retry_url,
+                meta.get("duration_seconds"),
+                prev_supa_job_id,
+            )
+        return {
+            "success": True,
+            "recording_id": clean_id,
+            "status": "processing",
+            "processing_stage": "fetching_transcript",
+            "message": f"YouTube transcript retrieval restarted for recording '{clean_id}'.",
+        }
 
     upsert_recording_meta(
         recording_id=clean_id,

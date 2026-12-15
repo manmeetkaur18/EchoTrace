@@ -458,8 +458,10 @@ export default function UploadDialog({
           result.error_message || 'Opened embedded YouTube workspace — import a transcript or upload video to unlock Ask AI.',
           'info'
         );
+      } else if (result.processing_stage === 'fetching_transcript') {
+        addToast('Fetching YouTube transcript in background.', 'info');
       } else if (oauthToken || oauthStatus?.connected || result.media_type === 'transcript') {
-        addToast('Authorized YouTube captions retrieved. Indexing transcript.', 'success');
+        addToast('YouTube captions retrieved. Processing and indexing transcript.', 'success');
       } else {
         addToast('URL import started. Downloading and transcribing in background.', 'success');
       }
@@ -909,7 +911,7 @@ export default function UploadDialog({
                       </span>
                       {previewData.supported ? (
                         <span className="badge badge-ready" style={{ fontSize: 10 }}>
-                          <CheckCircle2 size={10} /> Supported
+                          <CheckCircle2 size={10} /> {previewData.provider === 'supadata' ? 'Transcript Ready' : 'Supported'}
                         </span>
                       ) : previewData.availability === 'server_blocked' && previewData.platform === 'youtube' ? (
                         <span className="badge badge-processing" style={{ fontSize: 10 }}>

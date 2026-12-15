@@ -18,8 +18,10 @@ STAGE_PROGRESS_MAP = {
     "url_validated": 12,
     "fetching_metadata": 16,
     "fetching_video": 16,
+    "fetching_transcript": 18,
     "metadata_retrieved": 22,
-    "transcript_available": 45,
+    "processing_transcript": 55,
+    "transcript_available": 55,
     "waiting_for_transcript": 30,
     "downloading_media": 28,
     "downloading": 28,
@@ -30,8 +32,8 @@ STAGE_PROGRESS_MAP = {
     "generating_results": 86,
     "generating_transcript": 86,
     "generating_embeddings": 86,
-    "indexing": 95,
-    "indexing_transcript": 95,
+    "indexing": 92,
+    "indexing_transcript": 92,
     "ready": 100,
     "completed": 100,
     "failed": 0,
@@ -282,6 +284,42 @@ def claim_next_job(
             raise
 
     return get_job(claimed_id, db_path=db_path) if claimed_id else None
+
+
+def update_job_payload(
+    job_id: str,
+    payload_patch: Dict[str, Any],
+    db_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Safely merges fields into payload_json (e.g., supadata_job_id) so restarts resume cleanly."""
+    init_jobs_table(db_path)
+    now = time.time()
+    clean_id = job_id.strip()
+    with get_db_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = conn.execute(
+                "SELECT payload_json FROM processing_jobs WHERE job_id = ?;",
+                (clean_id,),
+            ).fetchone()
+            existing_payload: Dict[str, Any] = {}
+            if row is not None:
+                try:
+                    loaded = json.loads(row["payload_json"] or "{}")
+                    if isinstance(loaded, dict):
+                        existing_payload = loaded
+                except Exception:
+                    existing_payload = {}
+            merged = {**existing_payload, **(payload_patch or {})}
+            conn.execute(
+                "UPDATE processing_jobs SET payload_json = ?, updated_at = ? WHERE job_id = ?;",
+                (json.dumps(merged, ensure_ascii=False), now, clean_id),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
 
 def update_job_progress(

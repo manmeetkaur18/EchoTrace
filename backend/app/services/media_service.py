@@ -140,6 +140,15 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
     ):
         return "This video is private or unavailable."
 
+    if (
+        "supadata" in raw_lower
+        or "no native youtube captions" in raw_lower
+        or "native captions are unavailable" in raw_lower
+    ):
+        clean_supa = re.sub(r"\b(sd_|gsk_|sk-|AIzaSy)[a-zA-Z0-9_\-]{8,}\b", "[REDACTED_API_KEY]", raw)
+        clean_supa = re.sub(r"(?i)(password|secret|token|api_key|x-api-key)\s*[:=]\s*[^\s;,]+", r"\1=[REDACTED]", clean_supa)
+        return clean_supa[:280]
+
     # 2. TED Talk platform restriction
     if "ted" in raw_lower and ("restricted" in raw_lower or "licensing" in raw_lower or "terms" in raw_lower):
         return "TED Talk ingestion is restricted by licensing terms. Please upload an authorized audio/video file directly."
@@ -209,7 +218,7 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
     sanitized = raw
 
     # Strip API keys
-    sanitized = re.sub(r"\b(gsk_|sk-|AIzaSy)[a-zA-Z0-9_\-]{8,}\b", "[REDACTED_API_KEY]", sanitized)
+    sanitized = re.sub(r"\b(sd_|gsk_|sk-|AIzaSy)[a-zA-Z0-9_\-]{8,}\b", "[REDACTED_API_KEY]", sanitized)
     # Strip database credentials / passwords
     sanitized = re.sub(r"(?i)(password|secret|token|api_key)\s*=\s*[^\s;,]+", r"\1=[REDACTED]", sanitized)
     # Strip Windows & Unix filesystem paths
