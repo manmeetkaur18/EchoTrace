@@ -173,6 +173,8 @@ export default function UploadDialog({
   const [transcriptFile, setTranscriptFile] = useState(null);
   const [transcriptTitle, setTranscriptTitle] = useState('');
   const [transcriptSourceUrl, setTranscriptSourceUrl] = useState('');
+  const [transcriptThumbnailUrl, setTranscriptThumbnailUrl] = useState('');
+  const [transcriptRecordingId, setTranscriptRecordingId] = useState(null);
   const [transcriptError, setTranscriptError] = useState('');
 
   const fileInputRef = useRef(null);
@@ -186,6 +188,8 @@ export default function UploadDialog({
   useEffect(() => {
     if (open) {
       setTab(normalizeTab(initialTab));
+      setTranscriptRecordingId(initialDraft?.recordingId || null);
+      setTranscriptThumbnailUrl(initialDraft?.thumbnailUrl || '');
       if (initialDraft?.sourceUrl) {
         setTranscriptSourceUrl(initialDraft.sourceUrl);
       }
@@ -258,6 +262,8 @@ export default function UploadDialog({
     setTranscriptFile(null);
     setTranscriptTitle('');
     setTranscriptSourceUrl('');
+    setTranscriptThumbnailUrl('');
+    setTranscriptRecordingId(null);
     setTranscriptError('');
     setTab(normalizeTab(initialTab));
   };
@@ -495,6 +501,7 @@ export default function UploadDialog({
         transcriptText,
         title: transcriptTitle,
         sourceUrl: transcriptSourceUrl,
+        recordingId: transcriptRecordingId,
       });
       addToast('Transcript import started. Indexing segments in background.', 'success');
       reset();
@@ -510,9 +517,14 @@ export default function UploadDialog({
   };
 
   const switchToTranscriptWithUrlContext = () => {
+    previewRequestIdRef.current += 1;
+    setIsPreviewing(false);
     setTranscriptSourceUrl(urlValue.trim());
     if (previewData?.title) {
       setTranscriptTitle(previewData.title);
+    }
+    if (previewData?.thumbnail_url) {
+      setTranscriptThumbnailUrl(previewData.thumbnail_url);
     }
     setTranscriptError('');
     setTab('transcript');
@@ -946,6 +958,7 @@ export default function UploadDialog({
                   className="btn btn-primary"
                   onClick={handleUrlSubmit}
                   disabled={isUploading || isPreviewing || !urlValue.trim() || Boolean(previewBlocked)}
+                  title={previewBlocked ? 'Automatic server import is blocked for this URL — use Import Transcript Instead or Upload Video File.' : undefined}
                 >
                   {isUploading
                     ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Importing…</>
@@ -957,6 +970,39 @@ export default function UploadDialog({
 
           {tab === 'transcript' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+              {(transcriptThumbnailUrl || transcriptRecordingId) && (
+                <div
+                  className="card card-sm url-preview-card"
+                  style={{
+                    background: 'var(--color-bg-elevated)',
+                    borderColor: 'var(--color-border-subtle)',
+                  }}
+                >
+                  {transcriptThumbnailUrl && (
+                    <img
+                      src={transcriptThumbnailUrl}
+                      alt={transcriptTitle || 'Video thumbnail'}
+                      style={{
+                        width: 84,
+                        height: 48,
+                        objectFit: 'cover',
+                        borderRadius: 'var(--radius-md)',
+                        flexShrink: 0,
+                        background: 'var(--color-bg-overlay)',
+                      }}
+                    />
+                  )}
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <span className="badge badge-default" style={{ fontSize: 10, marginBottom: 3 }}>
+                      {transcriptRecordingId ? 'Attaching to existing recording' : 'Linked YouTube source'}
+                    </span>
+                    <p className="truncate" style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
+                      {transcriptTitle || transcriptSourceUrl || 'Transcript Import'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               <div className="transcript-meta-grid">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <label htmlFor="transcript-title-input" style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-secondary)' }}>

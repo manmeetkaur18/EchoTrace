@@ -701,7 +701,7 @@ export async function ingestMediaUrl(url, requestedEpisode = null, force = false
  * Imports a timestamped or plain-text transcript (.srt, .vtt, .txt, .json, or pasted YouTube transcript),
  * optionally linked to a source URL (such as YouTube) for title, thumbnail, and embedded playback.
  */
-export async function importTranscript({ file = null, transcriptText = '', title = '', sourceUrl = '' }) {
+export async function importTranscript({ file = null, transcriptText = '', title = '', sourceUrl = '', recordingId = null }) {
   const formData = new FormData();
   if (file) {
     formData.append('file', file);
@@ -714,6 +714,9 @@ export async function importTranscript({ file = null, transcriptText = '', title
   }
   if (sourceUrl && sourceUrl.trim()) {
     formData.append('source_url', sourceUrl.trim());
+  }
+  if (recordingId && recordingId.trim()) {
+    formData.append('recording_id', recordingId.trim());
   }
 
   let res;

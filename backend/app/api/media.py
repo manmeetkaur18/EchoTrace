@@ -779,12 +779,13 @@ async def import_transcript_endpoint(
     title: Optional[str] = Form(default=None),
     source_url: Optional[str] = Form(default=None),
     duration_seconds: Optional[float] = Form(default=None),
+    recording_id: Optional[str] = Form(default=None),
     file: Optional[UploadFile] = File(default=None),
     async_process: bool = Query(True),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """
-    Creates a searchable, timestamp-indexed EchoTrace recording directly from a pasted
+    Creates or updates a searchable, timestamp-indexed EchoTrace recording directly from a pasted
     transcript or uploaded .srt, .vtt, .txt, or .json transcript file.
     Ideal when cloud server IPs are blocked from downloading media from third-party hosts.
     """
@@ -796,6 +797,17 @@ async def import_transcript_endpoint(
         URLSourceError,
         fetch_official_youtube_metadata,
     )
+
+    existing_meta: Optional[Dict[str, Any]] = None
+    target_rec_id: Optional[str] = None
+    if recording_id is not None and recording_id.strip():
+        existing_meta = require_owned_recording(recording_id.strip(), current_user["id"])
+        if existing_meta.get("status") == "processing":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot overwrite a recording while it is actively processing.",
+            )
+        target_rec_id = existing_meta["recording_id"]
 
     upload_filename: Optional[str] = None
     raw_text = (transcript_text or "").strip()
@@ -809,15 +821,18 @@ async def import_transcript_endpoint(
             )
         raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
 
-    safe_url: Optional[str] = None
+    safe_url: Optional[str] = existing_meta.get("source_url") if existing_meta else None
     official_title: Optional[str] = None
-    official_thumb: Optional[str] = None
-    resolved_platform = "transcript"
-    duration_hint = duration_seconds
+    official_thumb: Optional[str] = existing_meta.get("thumbnail_url") if existing_meta else None
+    resolved_platform = (existing_meta.get("platform") if existing_meta else None) or "transcript"
+    duration_hint = duration_seconds if duration_seconds is not None else (
+        existing_meta.get("duration_seconds") if existing_meta else None
+    )
 
-    if source_url and source_url.strip():
+    effective_source_url = source_url.strip() if source_url and source_url.strip() else safe_url
+    if effective_source_url:
         try:
-            safe_url = await run_in_threadpool(validate_url_security, source_url.strip())
+            safe_url = await run_in_threadpool(validate_url_security, effective_source_url)
         except (ValueError, TypeError) as sec_err:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -835,7 +850,7 @@ async def import_transcript_endpoint(
                             detail=official.reason or "This video is private or unavailable.",
                         )
                     official_title = official.title
-                    official_thumb = official.thumbnail_url
+                    official_thumb = official.thumbnail_url or official_thumb
                     if duration_hint is None and official.duration_seconds is not None:
                         duration_hint = official.duration_seconds
             except URLSourceError as src_err:
@@ -856,10 +871,24 @@ async def import_transcript_endpoint(
             detail=sanitize_error_message(val_err) or str(val_err),
         )
 
-    rec_id = str(uuid.uuid4())
+    rec_id = target_rec_id or str(uuid.uuid4())
     segments = parsed_transcript.get("segments") or []
     derived_dur = round(max((float(s["end"]) for s in segments), default=0.0), 2)
-    clean_title = (title or "").strip() or official_title or upload_filename or safe_url or "Imported Transcript"
+    existing_title = (
+        existing_meta.get("original_filename")
+        if existing_meta
+        and isinstance(existing_meta.get("original_filename"), str)
+        and not existing_meta["original_filename"].startswith(("http://", "https://"))
+        else None
+    )
+    clean_title = (
+        (title or "").strip()
+        or official_title
+        or existing_title
+        or upload_filename
+        or safe_url
+        or "Imported Transcript"
+    )
 
     upsert_recording_meta(
         recording_id=rec_id,
@@ -870,6 +899,7 @@ async def import_transcript_endpoint(
         status="processing",
         processing_stage="queued",
         duration_seconds=derived_dur,
+        chunk_count=0,
         source_url=safe_url,
         thumbnail_url=official_thumb,
         platform=resolved_platform,

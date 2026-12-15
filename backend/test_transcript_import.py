@@ -175,8 +175,118 @@ Second line of caption.
                     "/api/rag/ask",
                     json={"query": "What does the speaker recommend?", "recording_id": rec_id, "top_k": 5},
                 )
-            self.assertEqual(rag_resp.status_code, status.HTTP_200_OK)
-            self.assertTrue(rag_resp.json()["has_evidence"])
+                self.assertEqual(rag_resp.status_code, status.HTTP_200_OK)
+                self.assertTrue(rag_resp.json()["has_evidence"])
+
+                # Global search (recording_id=None) also finds imported transcript chunks
+                with patch("app.routers.rag.list_recordings_meta", side_effect=lambda **kw: media_service.list_recordings_meta(**kw, db_path=self.db_path)):
+                    global_resp = self.client.post(
+                        "/api/rag/ask",
+                        json={"query": "What does the speaker recommend?", "top_k": 5},
+                    )
+                self.assertEqual(global_resp.status_code, status.HTTP_200_OK)
+                self.assertTrue(global_resp.json()["has_evidence"])
+
+            # Verify GET /media/{rec_id}/transcript returns indexed chunks
+            tr_resp = self.client.get(f"/media/{rec_id}/transcript")
+            self.assertEqual(tr_resp.status_code, status.HTTP_200_OK)
+            self.assertGreater(tr_resp.json()["chunk_count"], 0)
+
+    def test_parse_bom_vtt_styles_and_rolling_caption_dedup(self):
+        """Handles UTF-8 BOM, multi-line VTT STYLE/NOTE blocks, and rolling caption line overlap."""
+        bom_vtt = (
+            "\ufeffWEBVTT\n\n"
+            "STYLE\n::cue {\n  color: white;\n}\n\n"
+            "NOTE Generated captions\nline two of note\n\n"
+            "00:00:01.000 --> 00:00:03.000 align:start position:0%\n"
+            "First sentence starts\ncontinues here.\n\n"
+            "00:00:03.000 --> 00:00:05.500\n"
+            "continues here.\nSecond sentence begins.\n"
+        )
+        parsed = transcript_import_service.parse_imported_transcript(bom_vtt, filename="rolling.vtt")
+        segs = parsed["segments"]
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0]["text"], "First sentence starts continues here.")
+        self.assertEqual(segs[1]["text"], "Second sentence begins.")
+
+    def test_attach_transcript_to_blocked_youtube_recording_and_enforce_ownership(self):
+        """Attaching a transcript via recording_id upgrades a failed YouTube recording in place and isolates users."""
+        chroma_client = chromadb.PersistentClient(path=str(self.chroma_dir))
+        test_col = chroma_client.get_or_create_collection(
+            name="echotrace_transcript_attach",
+            metadata={"hnsw:space": "cosine"},
+        )
+        fake_vec = [0.07] * 768
+
+        blocked_id = "11111111-2222-4333-8444-555555555555"
+        other_user_rec = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+        media_service.upsert_recording_meta(
+            recording_id=blocked_id,
+            original_filename="You Can Change Your Emotional Patterns In 30 Days",
+            saved_filename=f"{blocked_id}.mp4",
+            media_type="video",
+            status="failed",
+            processing_stage="failed",
+            error_message="YouTube blocked server access from this cloud host. Your EchoTrace account is active — use Import Transcript or upload the video file directly.",
+            source_url="https://www.youtube.com/watch?v=i7l_wSgTOP0",
+            thumbnail_url="https://i.ytimg.com/vi/i7l_wSgTOP0/hqdefault.jpg",
+            platform="youtube",
+            owner_user_id=self.test_user["id"],
+            db_path=self.db_path,
+        )
+        media_service.upsert_recording_meta(
+            recording_id=other_user_rec,
+            original_filename="Other User Video",
+            saved_filename=f"{other_user_rec}.mp4",
+            media_type="video",
+            status="failed",
+            owner_user_id="usr-someone-else",
+            db_path=self.db_path,
+        )
+
+        with (
+            patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=i7l_wSgTOP0"),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=None),
+            patch("app.services.pipeline_service.embed_document", return_value=fake_vec),
+            patch("app.services.vector_store_service.get_vector_collection", return_value=test_col),
+            patch("app.services.retrieval_service.get_vector_collection", return_value=test_col),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+        ):
+            # Cross-user recording_id attachment must be rejected (403)
+            forbidden = self.client.post(
+                "/media/transcript?async_process=false",
+                data={
+                    "recording_id": other_user_rec,
+                    "transcript_text": "0:00\nUnauthorized attempt.",
+                },
+            )
+            self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
+
+            # Owner attaching VTT transcript upgrades the exact same recording_id
+            vtt_bytes = b"WEBVTT\n\n00:00.000 --> 00:08.000\nEmotional patterns can shift in 30 days.\n"
+            upgrade = self.client.post(
+                "/media/transcript?async_process=false",
+                data={"recording_id": blocked_id},
+                files={"file": ("patterns.vtt", vtt_bytes, "text/vtt")},
+            )
+            self.assertEqual(upgrade.status_code, status.HTTP_201_CREATED, msg=upgrade.text)
+            self.assertEqual(upgrade.json()["recording_id"], blocked_id)
+
+            upgraded_meta = self.client.get(f"/media/{blocked_id}/status").json()
+            self.assertEqual(upgraded_meta["status"], "ready")
+            self.assertEqual(upgraded_meta["media_type"], "transcript")
+            self.assertIsNone(upgraded_meta["error_message"])
+            self.assertEqual(upgraded_meta["original_filename"], "You Can Change Your Emotional Patterns In 30 Days")
+            self.assertEqual(upgraded_meta["thumbnail_url"], "https://i.ytimg.com/vi/i7l_wSgTOP0/hqdefault.jpg")
+            self.assertEqual(upgraded_meta["source_url"], "https://www.youtube.com/watch?v=i7l_wSgTOP0")
+
+            tr_resp = self.client.get(f"/media/{blocked_id}/transcript")
+            self.assertEqual(tr_resp.status_code, status.HTTP_200_OK)
+            self.assertIn("Emotional patterns can shift in 30 days.", tr_resp.json()["chunks"][0]["text"])
 
     def test_retry_blocked_youtube_recording_returns_409_and_flags_non_retryable(self):
         """Server-blocked YouTube recordings report retryable=False and reject repeated retry calls cleanly."""

@@ -417,6 +417,7 @@ function AppContent() {
                 onDeleteRecording={requestDeleteRecording}
                 onRetryRecording={handleRetryRecording}
                 onOpenTranscriptImport={(draft) => handleRequestUpload('transcript', draft)}
+                onOpenFileUpload={() => handleRequestUpload('file')}
                 onUpdateRecording={handleUpdateRecording}
               />
             )}

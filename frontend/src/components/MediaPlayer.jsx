@@ -300,12 +300,46 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
             </p>
           </>
         ) : recording.status === 'failed' ? (
-          <>
-            <Film size={28} color="var(--color-danger)" />
-            <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-danger)' }}>
-              Processing failed
-            </p>
-          </>
+          recording.thumbnail_url ? (
+            <div style={{ width: '100%' }}>
+              <div className="player-video-wrap" style={{ position: 'relative', background: '#000' }}>
+                <img
+                  src={recording.thumbnail_url}
+                  alt={recording.original_filename || 'Video thumbnail'}
+                  style={{ width: '100%', height: '100%', objectFit: 'cover', opacity: 0.48 }}
+                />
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 'var(--space-2)',
+                    padding: 'var(--space-4)',
+                    textAlign: 'center',
+                    background: 'linear-gradient(180deg, rgba(10,12,18,0.35), rgba(10,12,18,0.78))',
+                  }}
+                >
+                  <Film size={24} color="var(--color-danger)" />
+                  <p style={{ fontSize: 'var(--text-sm)', fontWeight: 'var(--weight-medium)', color: '#fff' }}>
+                    {recording.original_filename || 'Video preview'}
+                  </p>
+                  <span className="badge badge-failed" style={{ fontSize: 11 }}>
+                    Processing failed
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <>
+              <Film size={28} color="var(--color-danger)" />
+              <p style={{ fontSize: 'var(--text-sm)', color: 'var(--color-danger)' }}>
+                Processing failed
+              </p>
+            </>
+          )
         ) : (
           <>
             <div className="spinner spinner-lg" />

@@ -12,6 +12,7 @@ import {
   Columns2,
   Maximize2,
   FileText,
+  Upload,
 } from 'lucide-react';
 import MediaPlayer from '../components/MediaPlayer';
 import TranscriptViewer from '../components/TranscriptViewer';
@@ -66,6 +67,7 @@ export default function RecordingWorkspacePage({
   onDeleteRecording,
   onRetryRecording,
   onOpenTranscriptImport,
+  onOpenFileUpload,
   onUpdateRecording,
 }) {
   const { id } = useParams();
@@ -411,7 +413,9 @@ export default function RecordingWorkspacePage({
                 className="btn btn-primary btn-sm"
                 onClick={() =>
                   onOpenTranscriptImport({
+                    recordingId: currentRecording.recording_id,
                     sourceUrl: currentRecording.source_url || '',
+                    thumbnailUrl: currentRecording.thumbnail_url || '',
                     title: /^https?:\/\//i.test(currentRecording.original_filename || '')
                       ? ''
                       : currentRecording.original_filename || '',
@@ -419,6 +423,14 @@ export default function RecordingWorkspacePage({
                 }
               >
                 <FileText size={12} /> Import Transcript Instead
+              </button>
+            )}
+            {(currentRecording.source_url || currentRecording.platform === 'youtube') && onOpenFileUpload && (
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={onOpenFileUpload}
+              >
+                <Upload size={12} /> Upload Video File
               </button>
             )}
             <button

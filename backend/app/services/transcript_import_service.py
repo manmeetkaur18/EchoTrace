@@ -83,18 +83,25 @@ def _parse_json_transcript(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 def _parse_srt_or_vtt(raw_text: str) -> Optional[Dict[str, Any]]:
-    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     has_cue = any(_SRT_VTT_CUE_RE.match(line) for line in lines[:200])
     if not has_cue:
         return None
 
     segments: List[Dict[str, Any]] = []
+    last_cue_lines: List[str] = []
     idx = 0
     total = len(lines)
     while idx < total:
         line = lines[idx].strip()
-        if not line or line.upper().startswith("WEBVTT") or line.upper().startswith("NOTE") or line.upper().startswith("STYLE") or line.upper().startswith("KIND:") or line.upper().startswith("LANGUAGE:"):
+        upper_line = line.upper()
+        if not line or upper_line.startswith("WEBVTT") or upper_line.startswith("KIND:") or upper_line.startswith("LANGUAGE:"):
             idx += 1
+            continue
+        if upper_line.startswith(("NOTE", "STYLE", "REGION")) and "-->" not in line:
+            idx += 1
+            while idx < total and lines[idx].strip():
+                idx += 1
             continue
         cue_match = _SRT_VTT_CUE_RE.match(line)
         if not cue_match:
@@ -107,14 +114,30 @@ def _parse_srt_or_vtt(raw_text: str) -> Optional[Dict[str, Any]]:
         idx += 1
         cue_lines: List[str] = []
         while idx < total and lines[idx].strip():
-            cue_lines.append(lines[idx].strip())
+            cleaned_line = _clean_caption_text(lines[idx].strip())
+            if cleaned_line:
+                cue_lines.append(cleaned_line)
             idx += 1
-        text = _clean_caption_text(" ".join(cue_lines))
+        if not cue_lines:
+            continue
+
+        deduped_lines = list(cue_lines)
+        if segments and last_cue_lines and abs(segments[-1]["end"] - start_s) <= 0.5:
+            max_overlap = min(len(last_cue_lines), len(cue_lines))
+            for k in range(max_overlap, 0, -1):
+                if last_cue_lines[-k:] == cue_lines[:k]:
+                    deduped_lines = cue_lines[k:]
+                    break
+
+        last_cue_lines = cue_lines
+        text = " ".join(deduped_lines).strip()
         if text:
             if segments and segments[-1]["text"] == text and abs(segments[-1]["end"] - start_s) <= 0.5:
                 segments[-1]["end"] = max(segments[-1]["end"], end_s)
             else:
                 segments.append({"id": len(segments), "start": start_s, "end": end_s, "text": text})
+        elif segments and abs(segments[-1]["end"] - start_s) <= 0.5:
+            segments[-1]["end"] = max(segments[-1]["end"], end_s)
     if not segments:
         raise ValueError("Subtitle file (.srt / .vtt) contains timestamps but no readable dialogue text.")
     return validate_normalized_transcript({"segments": segments, "language": "unknown"})
@@ -242,6 +265,10 @@ def parse_imported_transcript(
     into EchoTrace's normalized timestamped transcript schema and enforces the 3-hour limit.
     """
     if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("Please provide transcript text or upload a .srt, .vtt, .txt, or .json transcript file.")
+
+    raw_text = raw_text.lstrip("\ufeff")
+    if not raw_text.strip():
         raise ValueError("Please provide transcript text or upload a .srt, .vtt, .txt, or .json transcript file.")
 
     if len(raw_text.encode("utf-8", errors="ignore")) > MAX_TRANSCRIPT_BYTES:
