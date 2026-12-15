@@ -9,11 +9,18 @@ from app.services.media_service import get_recording_transcript_chunks, list_rec
 from app.services.qa_history_service import (
     clear_recording_qa_history,
     delete_qa_entry,
+    get_grounded_evidence_for_recording,
+    get_latest_qa_entry,
     get_qa_history,
     save_qa_entry,
     validate_history_id,
 )
-from app.services.rag_service import answer_query, format_timestamp_range
+from app.services.rag_service import (
+    answer_query,
+    build_missing_context_clarification,
+    classify_query_intent_and_style,
+    format_timestamp_range,
+)
 from app.services.retrieval_service import search_transcript_chunks
 
 # Configure module logger for server-side diagnostics
@@ -259,15 +266,57 @@ def ask_question(
         allowed_recording_ids = [r["recording_id"] for r in user_recordings]
 
     try:
-        answer_kwargs: Dict[str, Any] = {
-            "query": request.query,
-            "recording_id": scoped_recording_id,
-            "top_k": request.top_k,
-        }
-        if allowed_recording_ids is not None:
-            answer_kwargs["allowed_recording_ids"] = allowed_recording_ids
+        style_info = classify_query_intent_and_style(request.query)
+        if style_info["is_followup"]:
+            if scoped_recording_id is None:
+                result = {
+                    "query": request.query.strip(),
+                    "answer": build_missing_context_clarification(style_info),
+                    "has_evidence": False,
+                    "sources": [],
+                }
+            else:
+                latest_turn = get_latest_qa_entry(
+                    scoped_recording_id,
+                    owner_user_id=current_user["id"],
+                )
+                if latest_turn is None or not latest_turn.get("has_evidence"):
+                    result = {
+                        "query": request.query.strip(),
+                        "answer": build_missing_context_clarification(style_info),
+                        "has_evidence": False,
+                        "sources": [],
+                    }
+                else:
+                    context_evidence = (
+                        get_grounded_evidence_for_recording(
+                            scoped_recording_id,
+                            owner_user_id=current_user["id"],
+                        )
+                        if (
+                            style_info.get("length_mode") == "detailed"
+                            or style_info.get("wants_examples")
+                            or not latest_turn.get("evidence")
+                        )
+                        else latest_turn.get("evidence")
+                    )
+                    result = answer_query(
+                        query=request.query,
+                        recording_id=scoped_recording_id,
+                        top_k=request.top_k,
+                        previous_turn=latest_turn,
+                        context_evidence=context_evidence,
+                    )
+        else:
+            answer_kwargs: Dict[str, Any] = {
+                "query": request.query,
+                "recording_id": scoped_recording_id,
+                "top_k": request.top_k,
+            }
+            if allowed_recording_ids is not None:
+                answer_kwargs["allowed_recording_ids"] = allowed_recording_ids
 
-        result = answer_query(**answer_kwargs)
+            result = answer_query(**answer_kwargs)
     except (ValueError, TypeError) as val_err:
         logger.warning("RAG input validation failure: %s", val_err)
         raise HTTPException(

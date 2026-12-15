@@ -311,6 +311,109 @@ def get_qa_history(
     }
 
 
+def get_latest_qa_entry(
+    recording_id: str,
+    owner_user_id: Optional[str] = None,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Fetch the single most recent Q&A history entry scoped strictly to recording_id
+    (and owner_user_id when specified).
+    """
+    clean_recording_id = validate_recording_id(recording_id)
+    init_qa_history_table(db_path)
+
+    with get_db_connection(db_path) as conn:
+        if owner_user_id is not None:
+            row = conn.execute(
+                """
+                SELECT id, recording_id, question, answer, evidence, has_evidence, created_at, updated_at
+                FROM qa_history
+                WHERE recording_id = ? AND owner_user_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1;
+                """,
+                (clean_recording_id, owner_user_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT id, recording_id, question, answer, evidence, has_evidence, created_at, updated_at
+                FROM qa_history
+                WHERE recording_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT 1;
+                """,
+                (clean_recording_id,),
+            ).fetchone()
+
+    return _row_to_history_dict(row) if row is not None else None
+
+
+def get_grounded_evidence_for_recording(
+    recording_id: str,
+    owner_user_id: Optional[str] = None,
+    limit: int = 5,
+    max_chunks: int = 8,
+    db_path: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Collect deduplicated transcript evidence chunks from recent grounded Q&A turns
+    for this recording/user so follow-up expansions retain all previously retrieved sources.
+    """
+    clean_recording_id = validate_recording_id(recording_id)
+    init_qa_history_table(db_path)
+
+    with get_db_connection(db_path) as conn:
+        if owner_user_id is not None:
+            rows = conn.execute(
+                """
+                SELECT evidence
+                FROM qa_history
+                WHERE recording_id = ? AND owner_user_id = ? AND has_evidence = 1
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?;
+                """,
+                (clean_recording_id, owner_user_id, max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT evidence
+                FROM qa_history
+                WHERE recording_id = ? AND has_evidence = 1
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?;
+                """,
+                (clean_recording_id, max(1, int(limit))),
+            ).fetchall()
+
+    collected: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for row in rows:
+        try:
+            ev_list = json.loads(row["evidence"] or "[]")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(ev_list, list):
+            continue
+        for item in ev_list:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("chunk_id") or "")
+            if not cid or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            collected.append(item)
+            if len(collected) >= max_chunks:
+                break
+        if len(collected) >= max_chunks:
+            break
+
+    collected.sort(key=lambda c: (float(c.get("start", 0.0)), int(c.get("chunk_index", 0))))
+    return collected
+
+
 def delete_qa_entry(
     history_id: str,
     owner_user_id: Optional[str] = None,
