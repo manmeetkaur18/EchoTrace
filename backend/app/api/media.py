@@ -859,6 +859,22 @@ async def import_transcript_endpoint(
                     detail=sanitize_error_message(src_err) or str(src_err),
                 )
 
+    if target_rec_id is None and safe_url:
+        failed_existing = find_recording_by_source_url(
+            safe_url,
+            statuses=("failed",),
+            owner_user_id=current_user["id"],
+        )
+        if failed_existing is not None:
+            existing_meta = failed_existing
+            target_rec_id = failed_existing["recording_id"]
+            if official_title is None and isinstance(existing_meta.get("original_filename"), str):
+                if not existing_meta["original_filename"].startswith(("http://", "https://")):
+                    official_title = existing_meta["original_filename"]
+            official_thumb = official_thumb or existing_meta.get("thumbnail_url")
+            if duration_hint is None and existing_meta.get("duration_seconds") is not None:
+                duration_hint = existing_meta.get("duration_seconds")
+
     try:
         parsed_transcript = parse_imported_transcript(
             raw_text,

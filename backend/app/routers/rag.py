@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies.auth import get_current_user, require_owned_recording
-from app.services.media_service import list_recordings_meta, validate_recording_id
+from app.services.media_service import get_recording_transcript_chunks, list_recordings_meta, validate_recording_id
 from app.services.qa_history_service import (
     clear_recording_qa_history,
     delete_qa_entry,
@@ -13,7 +13,8 @@ from app.services.qa_history_service import (
     save_qa_entry,
     validate_history_id,
 )
-from app.services.rag_service import answer_query
+from app.services.rag_service import answer_query, format_timestamp_range
+from app.services.retrieval_service import search_transcript_chunks
 
 # Configure module logger for server-side diagnostics
 logger = logging.getLogger(__name__)
@@ -155,6 +156,41 @@ class RAGQueryResponse(BaseModel):
     )
 
 
+class RAGSearchRequest(RAGQueryRequest):
+    """Request schema for exact phrase + semantic transcript search."""
+
+    top_k: int = Field(
+        default=10,
+        gt=0,
+        description="Maximum number of matching transcript sections to return.",
+        examples=[10],
+    )
+
+
+class RAGSearchResultItem(BaseModel):
+    """Single matched transcript section returned by transcript search."""
+
+    chunk_id: str
+    recording_id: str
+    recording_title: Optional[str] = None
+    media_type: Optional[str] = None
+    chunk_index: int
+    start: float
+    end: float
+    timestamp_range: str
+    text: str
+    match_type: str = "semantic"
+    distance: float = 0.0
+
+
+class RAGSearchResponse(BaseModel):
+    """Response payload containing matched transcript sections."""
+
+    query: str
+    total: int
+    results: List[RAGSearchResultItem] = Field(default_factory=list)
+
+
 class QAHistoryEntry(BaseModel):
     """Schema for a single persisted Q&A turn."""
 
@@ -286,6 +322,110 @@ def ask_question(
         history_saved=history_saved,
         history_error=history_error,
     )
+
+
+@router.post(
+    "/search",
+    response_model=RAGSearchResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Search transcript sections by phrase and semantic similarity",
+    description="Searches ready transcripts owned by the user using exact phrase matching and semantic vector retrieval.",
+)
+def search_transcripts_endpoint(
+    request: RAGSearchRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+) -> RAGSearchResponse:
+    """
+    Returns matching timestamped transcript sections for either one recording or all
+    ready recordings owned by the authenticated user.
+    """
+    clean_query = request.query.strip()
+    scoped_recording_id = request.recording_id
+
+    if scoped_recording_id is not None:
+        meta = require_owned_recording(scoped_recording_id, current_user["id"])
+        scoped_recording_id = meta["recording_id"]
+        ready_metas = {scoped_recording_id: meta} if meta.get("status") == "ready" else {}
+    else:
+        user_recordings = list_recordings_meta(owner_user_id=current_user["id"])
+        ready_metas = {
+            r["recording_id"]: r for r in user_recordings if r.get("status") == "ready"
+        }
+
+    if not ready_metas:
+        return RAGSearchResponse(query=clean_query, total=0, results=[])
+
+    phrase_lower = clean_query.lower()
+    phrase_matches: List[RAGSearchResultItem] = []
+    seen_chunk_ids = set()
+
+    for rid, meta in ready_metas.items():
+        chunks = get_recording_transcript_chunks(rid)
+        for ch in chunks:
+            text_val = str(ch.get("text") or "")
+            if phrase_lower in text_val.lower():
+                cid = str(ch["chunk_id"])
+                seen_chunk_ids.add(cid)
+                start_f = float(ch["start"])
+                end_f = float(ch["end"])
+                phrase_matches.append(
+                    RAGSearchResultItem(
+                        chunk_id=cid,
+                        recording_id=rid,
+                        recording_title=meta.get("original_filename"),
+                        media_type=meta.get("media_type"),
+                        chunk_index=int(ch["chunk_index"]),
+                        start=start_f,
+                        end=end_f,
+                        timestamp_range=ch.get("timestamp_range") or format_timestamp_range(start_f, end_f),
+                        text=text_val,
+                        match_type="phrase",
+                        distance=0.0,
+                    )
+                )
+
+    combined: List[RAGSearchResultItem] = phrase_matches[: request.top_k]
+
+    if len(combined) < request.top_k:
+        try:
+            semantic_hits = search_transcript_chunks(
+                query=clean_query,
+                recording_id=scoped_recording_id,
+                top_k=request.top_k,
+                allowed_recording_ids=list(ready_metas.keys()),
+            )
+        except Exception as exc:
+            logger.warning("Semantic vector search failed (%s); returning phrase matches only.", type(exc).__name__)
+            semantic_hits = []
+
+        for hit in semantic_hits:
+            cid = str(hit["chunk_id"])
+            if cid in seen_chunk_ids:
+                continue
+            seen_chunk_ids.add(cid)
+            rid = str(hit["recording_id"])
+            meta = ready_metas.get(rid, {})
+            start_f = float(hit["start"])
+            end_f = float(hit["end"])
+            combined.append(
+                RAGSearchResultItem(
+                    chunk_id=cid,
+                    recording_id=rid,
+                    recording_title=meta.get("original_filename"),
+                    media_type=meta.get("media_type"),
+                    chunk_index=int(hit["chunk_index"]),
+                    start=start_f,
+                    end=end_f,
+                    timestamp_range=format_timestamp_range(start_f, end_f),
+                    text=str(hit["text"]),
+                    match_type="semantic",
+                    distance=float(hit.get("distance", 0.0)),
+                )
+            )
+            if len(combined) >= request.top_k:
+                break
+
+    return RAGSearchResponse(query=clean_query, total=len(combined), results=combined)
 
 
 @router.get(

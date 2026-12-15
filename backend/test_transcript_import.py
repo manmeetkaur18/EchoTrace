@@ -288,6 +288,82 @@ Second line of caption.
             self.assertEqual(tr_resp.status_code, status.HTTP_200_OK)
             self.assertIn("Emotional patterns can shift in 30 days.", tr_resp.json()["chunks"][0]["text"])
 
+            # Verify POST /api/rag/search finds exact phrase & returns timestamped section
+            with (
+                patch("app.routers.rag.list_recordings_meta", side_effect=lambda **kw: media_service.list_recordings_meta(**kw, db_path=self.db_path)),
+                patch("app.routers.rag.get_recording_transcript_chunks", side_effect=lambda rid: media_service.get_recording_transcript_chunks(rid, db_path=self.db_path, collection=test_col)),
+                patch("app.routers.rag.search_transcript_chunks", return_value=[]),
+            ):
+                srch = self.client.post(
+                    "/api/rag/search",
+                    json={"query": "shift in 30 days", "top_k": 5},
+                )
+                self.assertEqual(srch.status_code, status.HTTP_200_OK, msg=srch.text)
+                srch_data = srch.json()
+                self.assertEqual(srch_data["total"], 1)
+                self.assertEqual(srch_data["results"][0]["recording_id"], blocked_id)
+                self.assertEqual(srch_data["results"][0]["match_type"], "phrase")
+
+    def test_reject_empty_and_malformed_transcripts_and_auto_associate_failed_url(self):
+        """Rejects empty/malformed SRT, VTT, JSON, binary, and symbol-only inputs; auto-upgrades failed URL records."""
+        invalid_samples = [
+            ("", "empty.txt"),
+            ("   \n  ", "blank.txt"),
+            ("WEBVTT\n\n", "empty.vtt"),
+            ("1\n00:00:01 --> invalid_end\nbad cue\n", "bad_cue.srt"),
+            ("1\n00:99:99,000 --> 00:00:05,000\nout of range seconds\n", "bad_time.srt"),
+            ("{invalid json", "broken.json"),
+            ("hello\x00world", "binary.txt"),
+            ("--- ??? !!!", "symbols.txt"),
+        ]
+        for text, fname in invalid_samples:
+            with self.subTest(fname=fname):
+                with self.assertRaises(ValueError):
+                    transcript_import_service.parse_imported_transcript(text, filename=fname)
+
+        # Auto-associating a failed YouTube recording by matching source_url
+        chroma_client = chromadb.PersistentClient(path=str(self.chroma_dir))
+        test_col = chroma_client.get_or_create_collection(
+            name="echotrace_auto_attach",
+            metadata={"hnsw:space": "cosine"},
+        )
+        fake_vec = [0.09] * 768
+        failed_id = "22222222-3333-4444-8555-666666666666"
+        media_service.upsert_recording_meta(
+            recording_id=failed_id,
+            original_filename="How To Attract Money, Love & Career?",
+            saved_filename=f"{failed_id}.mp4",
+            media_type="video",
+            status="failed",
+            processing_stage="failed",
+            error_message="YouTube blocked server access from this cloud host.",
+            source_url="https://www.youtube.com/watch?v=v9AHBtbk-E0",
+            thumbnail_url="https://i.ytimg.com/vi/v9AHBtbk-E0/hqdefault.jpg",
+            platform="youtube",
+            owner_user_id=self.test_user["id"],
+            db_path=self.db_path,
+        )
+        with (
+            patch("app.services.url_ingestion_service.validate_url_security", return_value="https://www.youtube.com/watch?v=v9AHBtbk-E0"),
+            patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=None),
+            patch("app.services.pipeline_service.embed_document", return_value=fake_vec),
+            patch("app.services.vector_store_service.get_vector_collection", return_value=test_col),
+            patch("app.services.registry_service.DEFAULT_REGISTRY_DB_PATH", self.db_path),
+            patch("app.api.media.find_recording_by_source_url", side_effect=lambda *a, **kw: media_service.find_recording_by_source_url(*a, **kw, db_path=self.db_path)),
+            patch("app.api.media.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.dependencies.auth.get_recording_meta", side_effect=lambda rid: media_service.get_recording_meta(rid, db_path=self.db_path)),
+            patch("app.api.media.upsert_recording_meta", side_effect=lambda **kw: media_service.upsert_recording_meta(**kw, db_path=self.db_path)),
+        ):
+            resp = self.client.post(
+                "/media/transcript?async_process=false",
+                data={
+                    "source_url": "https://www.youtube.com/watch?v=v9AHBtbk-E0",
+                    "transcript_text": "0:00\nClarity and visualization shape daily action.",
+                },
+            )
+            self.assertEqual(resp.status_code, status.HTTP_201_CREATED, msg=resp.text)
+            self.assertEqual(resp.json()["recording_id"], failed_id)
+
     def test_retry_blocked_youtube_recording_returns_409_and_flags_non_retryable(self):
         """Server-blocked YouTube recordings report retryable=False and reject repeated retry calls cleanly."""
         media_service.upsert_recording_meta(

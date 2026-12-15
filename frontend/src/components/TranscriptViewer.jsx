@@ -1,5 +1,5 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
-import { FileText, Loader2, LocateFixed, AlertTriangle, RefreshCw } from 'lucide-react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { FileText, Loader2, LocateFixed, AlertTriangle, RefreshCw, Search, X } from 'lucide-react';
 import EmptyState from './EmptyState';
 import { getTranscriptAutoFollowPreference } from '../utils/preferences';
 
@@ -19,6 +19,12 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
   const isProgrammaticScrollRef = useRef(false);
   const manualPauseUntilRef = useRef(0);
   const [followPaused, setFollowPaused] = useState(!autoFollowEnabled);
+  const [phraseFilter, setPhraseFilter] = useState('');
+
+  const trimmedFilter = phraseFilter.trim().toLowerCase();
+  const visibleChunks = trimmedFilter
+    ? chunks.filter((chunk) => String(chunk.text || '').toLowerCase().includes(trimmedFilter))
+    : chunks;
 
   // Find the active chunk by current playback time
   const activeIndex = chunks.findIndex((chunk, i) => {
@@ -91,11 +97,51 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
           )}
           {chunks.length > 0 && (
             <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-              {chunks.length} sections
+              {trimmedFilter ? `${visibleChunks.length} / ${chunks.length} matches` : `${chunks.length} sections`}
             </span>
           )}
         </div>
       </div>
+
+      {chunks.length > 0 && (
+        <div
+          style={{
+            padding: 'var(--space-2) var(--space-4)',
+            borderBottom: '1px solid var(--color-border-subtle)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 'var(--space-2)',
+            background: 'var(--color-bg-elevated)',
+          }}
+        >
+          <Search size={13} color="var(--color-text-muted)" style={{ flexShrink: 0 }} />
+          <input
+            type="search"
+            className="input"
+            value={phraseFilter}
+            onChange={(e) => setPhraseFilter(e.target.value)}
+            placeholder="Search phrases in transcript…"
+            aria-label="Search phrases in transcript"
+            style={{
+              height: 30,
+              fontSize: 'var(--text-xs)',
+              padding: '4px 8px',
+              background: 'var(--color-bg-surface)',
+            }}
+          />
+          {phraseFilter && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => setPhraseFilter('')}
+              aria-label="Clear transcript search"
+              title="Clear search"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      )}
 
       <div
         ref={scrollContainerRef}
@@ -138,11 +184,20 @@ export default function TranscriptViewer({ chunks, currentTime, onSeek, isLoadin
           />
         )}
 
-        {!isLoading && !error && chunks.map((chunk, i) => {
-          const isActive = i === activeIndex;
+        {!isLoading && !error && trimmedFilter && visibleChunks.length === 0 && (
+          <EmptyState
+            icon={<Search size={20} />}
+            title="No matching transcript phrases"
+            description={`No sections matched "${phraseFilter.trim()}".`}
+          />
+        )}
+
+        {!isLoading && !error && visibleChunks.map((chunk) => {
+          const origIndex = chunks.indexOf(chunk);
+          const isActive = origIndex === activeIndex;
           return (
             <div
-              key={chunk.chunk_id ?? i}
+              key={chunk.chunk_id ?? origIndex}
               ref={isActive ? activeRef : null}
               className={`transcript-segment${isActive ? ' active' : ''}`}
               onClick={() => onSeek?.(chunk.start ?? 0)}

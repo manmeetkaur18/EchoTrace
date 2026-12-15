@@ -27,6 +27,8 @@ def _ts_parts_to_seconds(hours: Optional[str], minutes: str, seconds: str, milli
     h = int(hours) if hours is not None else 0
     m = int(minutes)
     s = int(seconds)
+    if s >= 60 or (hours is not None and m >= 60):
+        raise ValueError(f"Invalid timestamp '{hours + ':' if hours is not None else ''}{minutes}:{seconds}' (seconds and minutes must be < 60).")
     ms = int(millis.ljust(3, "0")) if millis else 0
     if m >= 60 and hours is None:
         return round(m * 60 + s + ms / 1000.0, 3)
@@ -38,13 +40,17 @@ def _clean_caption_text(raw: str) -> str:
     return re.sub(r"\s+", " ", no_tags).strip()
 
 
-def _parse_json_transcript(raw_text: str) -> Optional[Dict[str, Any]]:
+def _parse_json_transcript(raw_text: str, strict: bool = False) -> Optional[Dict[str, Any]]:
     stripped = raw_text.strip()
     if not stripped or stripped[0] not in ("{", "["):
+        if strict:
+            raise ValueError("JSON transcript file must contain a JSON object or array of segments.")
         return None
     try:
         payload = json.loads(stripped)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        if strict:
+            raise ValueError("Invalid JSON transcript format. Provide valid JSON with a non-empty 'segments' array.") from exc
         return None
 
     language = "unknown"
@@ -82,10 +88,14 @@ def _parse_json_transcript(raw_text: str) -> Optional[Dict[str, Any]]:
     return validate_normalized_transcript({"segments": segments, "language": language})
 
 
-def _parse_srt_or_vtt(raw_text: str) -> Optional[Dict[str, Any]]:
+def _parse_srt_or_vtt(raw_text: str, require_cues: bool = False) -> Optional[Dict[str, Any]]:
     lines = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     has_cue = any(_SRT_VTT_CUE_RE.match(line) for line in lines[:200])
     if not has_cue:
+        if require_cues:
+            raise ValueError(
+                "Invalid or empty subtitle file (.srt / .vtt): expected valid cue timestamps like '00:00:01,000 --> 00:00:05,000'."
+            )
         return None
 
     segments: List[Dict[str, Any]] = []
@@ -105,6 +115,10 @@ def _parse_srt_or_vtt(raw_text: str) -> Optional[Dict[str, Any]]:
             continue
         cue_match = _SRT_VTT_CUE_RE.match(line)
         if not cue_match:
+            if "-->" in line and require_cues:
+                raise ValueError(
+                    f"Malformed subtitle cue timestamp near line {idx + 1}: expected 'HH:MM:SS --> HH:MM:SS'."
+                )
             idx += 1
             continue
         start_s = _ts_parts_to_seconds(cue_match.group(1), cue_match.group(2), cue_match.group(3), cue_match.group(4))
@@ -212,6 +226,8 @@ def _parse_plain_text_fallback(raw_text: str, duration_hint_seconds: Optional[fl
     cleaned = _clean_caption_text(raw_text)
     if not cleaned:
         raise ValueError("Transcript content is empty.")
+    if not re.search(r"[^\W_]", cleaned):
+        raise ValueError("Transcript content does not contain readable text.")
 
     # Split into sentence-sized pieces (~350 chars max)
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", raw_text.strip()) if s.strip()]
@@ -268,6 +284,8 @@ def parse_imported_transcript(
         raise ValueError("Please provide transcript text or upload a .srt, .vtt, .txt, or .json transcript file.")
 
     raw_text = raw_text.lstrip("\ufeff")
+    if "\x00" in raw_text:
+        raise ValueError("Transcript contains binary or unreadable characters.")
     if not raw_text.strip():
         raise ValueError("Please provide transcript text or upload a .srt, .vtt, .txt, or .json transcript file.")
 
@@ -280,12 +298,16 @@ def parse_imported_transcript(
             f"Unsupported transcript format '{ext}'. Supported transcript files: .srt, .vtt, .txt, .json."
         )
 
+    stripped_start = raw_text.lstrip()
+    strict_json = ext == ".json" or stripped_start.startswith("{") or bool(re.match(r"^\[\s*(?:\{|\]|$)", stripped_start))
+    require_sub_cues = ext in (".srt", ".vtt") or stripped_start.upper().startswith("WEBVTT") or "-->" in raw_text
+
     parsed: Optional[Dict[str, Any]] = None
-    if ext == ".json" or raw_text.lstrip().startswith(("{", "[")):
-        parsed = _parse_json_transcript(raw_text)
+    if strict_json:
+        parsed = _parse_json_transcript(raw_text, strict=True)
 
     if parsed is None:
-        parsed = _parse_srt_or_vtt(raw_text)
+        parsed = _parse_srt_or_vtt(raw_text, require_cues=require_sub_cues)
 
     if parsed is None:
         parsed = _parse_timestamped_text(raw_text, duration_hint_seconds=duration_hint_seconds)

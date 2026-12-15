@@ -850,6 +850,37 @@ export async function askRAGQuestion(query, recordingId = null, topK = 5) {
 }
 
 /**
+ * Searches matching transcript sections using exact phrase + semantic vector retrieval.
+ */
+export async function searchTranscriptSections(query, recordingId = null, topK = 10) {
+  const payload = {
+    query,
+    top_k: topK,
+  };
+  if (recordingId) {
+    payload.recording_id = recordingId;
+  }
+
+  let res;
+  try {
+    res = await authFetch(`${API_BASE_URL}/api/rag/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (netErr) {
+    console.error('Transcript search failed:', netErr);
+    throw new Error('Connection failed while searching transcripts. Please try again.');
+  }
+
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to search transcripts');
+  }
+
+  return await res.json();
+}
+
+/**
  * Fetches persistent chronological Q&A history for an owned recording.
  */
 export async function getRAGHistory(recordingId, limit = 100, offset = 0) {
