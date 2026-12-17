@@ -238,10 +238,13 @@ def _is_recording_retryable(meta: Dict[str, Any]) -> bool:
     non_retryable_terms = (
         "blocked server access",
         "restricts automated",
+        "blocked automated",
         "confirm you're not a bot",
         "private or unavailable",
         "private, restricted",
         "private, age/region-restricted",
+        "requires account authorization",
+        "cookie check",
         "could not be found or is unavailable",
         "drm-protected",
         "unsupported url",
@@ -620,6 +623,92 @@ def handle_blocked_youtube_ingestion(recording_id: str, url: str) -> bool:
     return True
 
 
+def handle_url_ingestion_fallback(recording_id: str, url: str, exc: Exception) -> bool:
+    """
+    Preserves URL recording metadata and embedded playback when automatic media downloading fails
+    or is restricted (YouTube, TED, Vimeo), transitioning playable sources into 'waiting_for_transcript'
+    instead of leaving them unusable or wrongly failing them.
+    """
+    from app.services.url_ingestion_service import extract_youtube_video_id
+    from app.services.url_providers import (
+        AVAILABILITY_ACCESS_RESTRICTED,
+        AccessRestrictedError,
+        DownloadFailedError,
+        ServerBlockedError,
+        extract_ted_talk_slug,
+        extract_vimeo_video_id,
+        fetch_official_youtube_metadata,
+        fetch_ted_oembed_metadata,
+        fetch_vimeo_oembed_metadata,
+    )
+
+    if extract_youtube_video_id(url):
+        if isinstance(exc, ServerBlockedError):
+            if handle_blocked_youtube_ingestion(recording_id, url):
+                return True
+        if isinstance(exc, (AccessRestrictedError, DownloadFailedError)):
+            vid = extract_youtube_video_id(url)
+            try:
+                official = fetch_official_youtube_metadata(vid) if vid else None
+            except Exception:
+                official = None
+            if official is not None and official.availability != AVAILABILITY_ACCESS_RESTRICTED:
+                upsert_recording_meta(
+                    recording_id=recording_id,
+                    original_filename=official.title or None,
+                    thumbnail_url=official.thumbnail_url,
+                    duration_seconds=official.duration_seconds,
+                    media_type="youtube",
+                    platform="youtube",
+                    source_url=url,
+                    status="waiting_for_transcript",
+                    processing_stage="requires_user_transcript",
+                    error_message=(
+                        "Automatic download from YouTube was restricted or blocked for this video, "
+                        "but embedded playback is preserved. Import a transcript (.srt, .vtt, or pasted text) "
+                        "or upload the video file directly to enable Ask AI, Search & Study Mode."
+                    ),
+                )
+                return True
+
+    if extract_ted_talk_slug(url) and isinstance(exc, (ServerBlockedError, AccessRestrictedError, DownloadFailedError)):
+        ted_meta = fetch_ted_oembed_metadata(url)
+        if ted_meta is not None and not ted_meta.playable:
+            return False
+        upsert_recording_meta(
+            recording_id=recording_id,
+            original_filename=ted_meta.title if ted_meta and ted_meta.title else None,
+            thumbnail_url=ted_meta.thumbnail_url if ted_meta else None,
+            media_type="ted",
+            platform="ted",
+            source_url=url,
+            status="waiting_for_transcript",
+            processing_stage="requires_user_transcript",
+            error_message=sanitize_error_message(exc),
+        )
+        return True
+
+    if extract_vimeo_video_id(url) and isinstance(exc, (ServerBlockedError, AccessRestrictedError, DownloadFailedError)):
+        vimeo_meta = fetch_vimeo_oembed_metadata(url)
+        if vimeo_meta is not None and not vimeo_meta.playable:
+            return False
+        upsert_recording_meta(
+            recording_id=recording_id,
+            original_filename=vimeo_meta.title if vimeo_meta and vimeo_meta.title else None,
+            thumbnail_url=vimeo_meta.thumbnail_url if vimeo_meta else None,
+            duration_seconds=vimeo_meta.duration_seconds if vimeo_meta else None,
+            media_type="vimeo",
+            platform="vimeo",
+            source_url=url,
+            status="waiting_for_transcript",
+            processing_stage="requires_user_transcript",
+            error_message=sanitize_error_message(exc),
+        )
+        return True
+
+    return False
+
+
 def run_url_ingestion_background(
     url: str,
     recording_id: str,
@@ -669,45 +758,45 @@ def run_url_ingestion_background(
         logger.error("URL ingestion failed for recording '%s': %s", recording_id, exc, exc_info=True)
         if raise_on_error:
             raise
+        if handle_url_ingestion_fallback(recording_id, url, exc):
+            return
+
         from app.services.url_providers import (
-            AccessRestrictedError,
-            ServerBlockedError,
             extract_ted_talk_slug,
+            extract_vimeo_video_id,
             fetch_official_youtube_metadata,
             fetch_ted_oembed_metadata,
+            fetch_vimeo_oembed_metadata,
         )
         from app.services.url_ingestion_service import extract_youtube_video_id
-
-        if isinstance(exc, ServerBlockedError) and handle_blocked_youtube_ingestion(recording_id, url):
-            return
-
-        if extract_ted_talk_slug(url) and isinstance(exc, (ServerBlockedError, AccessRestrictedError)):
-            ted_meta = fetch_ted_oembed_metadata(url)
-            upsert_recording_meta(
-                recording_id=recording_id,
-                original_filename=ted_meta.title if ted_meta and ted_meta.title else None,
-                thumbnail_url=ted_meta.thumbnail_url if ted_meta else None,
-                media_type="ted",
-                platform="ted",
-                source_url=url,
-                status="waiting_for_transcript",
-                processing_stage="requires_user_transcript",
-                error_message=sanitize_error_message(exc),
-            )
-            return
 
         safe_msg = sanitize_error_message(exc)
         enriched_title = None
         enriched_thumb = None
         enriched_dur = None
+        detected_platform = None
         try:
             vid = extract_youtube_video_id(url)
             if vid:
+                detected_platform = "youtube"
                 official = fetch_official_youtube_metadata(vid)
                 if official and official.title:
                     enriched_title = official.title
                     enriched_thumb = official.thumbnail_url
                     enriched_dur = official.duration_seconds
+            elif extract_ted_talk_slug(url):
+                detected_platform = "ted"
+                ted_meta = fetch_ted_oembed_metadata(url)
+                if ted_meta:
+                    enriched_title = ted_meta.title
+                    enriched_thumb = ted_meta.thumbnail_url
+            elif extract_vimeo_video_id(url):
+                detected_platform = "vimeo"
+                vimeo_meta = fetch_vimeo_oembed_metadata(url)
+                if vimeo_meta:
+                    enriched_title = vimeo_meta.title
+                    enriched_thumb = vimeo_meta.thumbnail_url
+                    enriched_dur = vimeo_meta.duration_seconds
         except Exception:
             pass
 
@@ -716,6 +805,8 @@ def run_url_ingestion_background(
             original_filename=enriched_title,
             thumbnail_url=enriched_thumb,
             duration_seconds=enriched_dur,
+            source_url=url,
+            platform=detected_platform,
             status="failed",
             processing_stage="failed",
             error_message=safe_msg,
@@ -1256,9 +1347,53 @@ async def ingest_url_endpoint(
             "deduplicated": False,
         }
 
+    from app.services.url_providers import extract_vimeo_video_id, fetch_vimeo_oembed_metadata
+
+    vimeo_vid = extract_vimeo_video_id(safe_url)
+    if vimeo_vid and payload.embed_only:
+        vimeo_meta = await run_in_threadpool(fetch_vimeo_oembed_metadata, safe_url)
+        if vimeo_meta and vimeo_meta.availability == AVAILABILITY_ACCESS_RESTRICTED and not vimeo_meta.playable:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=vimeo_meta.reason or "This Vimeo video is unavailable.",
+            )
+        resolved_vimeo_title = (vimeo_meta.title if vimeo_meta and vimeo_meta.title else None) or safe_url
+        waiting_vimeo_msg = (
+            "Vimeo automated download was restricted by the host. Playback uses the embedded Vimeo player "
+            "where permitted — import an authorized transcript (.srt, .vtt, or pasted text) or upload the video directly."
+        )
+        upsert_recording_meta(
+            recording_id=rec_id,
+            original_filename=resolved_vimeo_title,
+            saved_filename=f"{rec_id}.vimeo",
+            media_type="vimeo",
+            file_size=0,
+            status="waiting_for_transcript",
+            processing_stage="requires_user_transcript",
+            duration_seconds=vimeo_meta.duration_seconds if vimeo_meta else None,
+            chunk_count=0,
+            source_url=safe_url,
+            thumbnail_url=vimeo_meta.thumbnail_url if vimeo_meta else None,
+            platform="vimeo",
+            owner_user_id=current_user["id"],
+            error_message=waiting_vimeo_msg,
+        )
+        return {
+            "success": True,
+            "job_id": rec_id,
+            "recording_id": rec_id,
+            "media_type": "vimeo",
+            "message": "Vimeo workspace created with embedded player; requires user-provided transcript.",
+            "status": "waiting_for_transcript",
+            "processing_stage": "requires_user_transcript",
+            "stage_detail": "Video playable — requires user-provided transcript.",
+            "progress_percent": 30,
+            "deduplicated": False,
+        }
+
     initial_media_type = "video" if safe_url.lower().endswith((".mp4", ".webm")) else "audio"
     initial_saved_fn = f"{rec_id}.mp4" if initial_media_type == "video" else f"{rec_id}.media"
-    initial_platform = "youtube" if vid else ("ted" if ted_slug else None)
+    initial_platform = "youtube" if vid else ("ted" if ted_slug else ("vimeo" if vimeo_vid else None))
 
     upsert_recording_meta(
         recording_id=rec_id,
@@ -1411,6 +1546,16 @@ async def import_transcript_endpoint(
             if ted_meta is not None:
                 official_title = ted_meta.title or official_title
                 official_thumb = ted_meta.thumbnail_url or official_thumb
+        else:
+            from app.services.url_providers import extract_vimeo_video_id, fetch_vimeo_oembed_metadata
+            if extract_vimeo_video_id(safe_url):
+                resolved_platform = "vimeo"
+                vimeo_meta = await run_in_threadpool(fetch_vimeo_oembed_metadata, safe_url)
+                if vimeo_meta is not None:
+                    official_title = vimeo_meta.title or official_title
+                    official_thumb = vimeo_meta.thumbnail_url or official_thumb
+                    if duration_hint is None and vimeo_meta.duration_seconds is not None:
+                        duration_hint = vimeo_meta.duration_seconds
 
     if target_rec_id is None and safe_url:
         failed_existing = find_recording_by_source_url(

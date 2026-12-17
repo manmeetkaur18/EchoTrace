@@ -149,8 +149,10 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
         clean_supa = re.sub(r"(?i)(password|secret|token|api_key|x-api-key)\s*[:=]\s*[^\s;,]+", r"\1=[REDACTED]", clean_supa)
         return clean_supa[:280]
 
-    # 2. TED Talk platform restriction
-    if "ted" in raw_lower and ("restricted" in raw_lower or "licensing" in raw_lower or "terms" in raw_lower):
+    # 2. TED Talk platform restriction (word-boundary match so words like 'restricted' or 'automated' never match)
+    if re.search(r"\bted\b|ted\.com|ted talk", raw_lower) and (
+        "restricted" in raw_lower or "licensing" in raw_lower or "terms" in raw_lower or "embed" in raw_lower
+    ):
         return (
             "TED Talk ingestion is restricted by licensing or host access terms. Playback uses the official TED "
             "embedded player where permitted — import an authorized transcript (.srt, .vtt, or pasted text) "
@@ -496,7 +498,36 @@ def find_recording_by_source_url(
                 (clean_url, *statuses),
             )
         row = cursor.fetchone()
-        return dict(row) if row is not None else None
+        if row is not None:
+            return dict(row)
+
+        # Fallback: match YouTube video ID or TED talk slug across URL variants (e.g. youtu.be vs watch?v=)
+        from app.services.url_ingestion_service import extract_youtube_video_id
+        from app.services.url_providers import extract_ted_talk_slug
+
+        yt_vid = extract_youtube_video_id(clean_url)
+        ted_slug = extract_ted_talk_slug(clean_url) if not yt_vid else None
+        if yt_vid or ted_slug:
+            if owner_user_id is not None:
+                cands = conn.execute(
+                    f"SELECT * FROM recordings_meta WHERE owner_user_id = ? AND status IN ({placeholders}) "
+                    "AND source_url IS NOT NULL ORDER BY created_at DESC;",
+                    (owner_user_id, *statuses),
+                ).fetchall()
+            else:
+                cands = conn.execute(
+                    f"SELECT * FROM recordings_meta WHERE status IN ({placeholders}) "
+                    "AND source_url IS NOT NULL ORDER BY created_at DESC;",
+                    (*statuses,),
+                ).fetchall()
+            for cand in cands:
+                cand_url = str(cand["source_url"] or "")
+                if yt_vid and extract_youtube_video_id(cand_url) == yt_vid:
+                    return dict(cand)
+                if ted_slug and extract_ted_talk_slug(cand_url) == ted_slug:
+                    return dict(cand)
+
+        return None
 
 
 def get_recording_meta(

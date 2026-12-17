@@ -430,7 +430,12 @@ function AppContent() {
           />
           <Route
             path="/study"
-            element={renderPrivateElement(<StudyModePage recordings={recordings} />)}
+            element={renderPrivateElement(
+              <StudyModePage
+                recordings={recordings}
+                onRefreshRecordings={() => refreshRecordings(user)}
+              />
+            )}
           />
           <Route
             path="/settings"

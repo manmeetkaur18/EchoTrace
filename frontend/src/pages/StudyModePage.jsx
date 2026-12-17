@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   GraduationCap,
   Send,
@@ -16,6 +17,7 @@ import {
   X,
   Play,
   Upload,
+  ExternalLink,
 } from 'lucide-react';
 import MarkdownRenderer from '../components/MarkdownRenderer';
 import DiagramPanel from '../components/DiagramPanel';
@@ -103,7 +105,9 @@ function formatMessageTime(unixSeconds) {
   }
 }
 
-export default function StudyModePage({ recordings = [] }) {
+export default function StudyModePage({ recordings = [], onRefreshRecordings }) {
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [messages, setMessages] = useState([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
   const [query, setQuery] = useState('');
@@ -112,6 +116,7 @@ export default function StudyModePage({ recordings = [] }) {
   const [referenceMode, setReferenceMode] = useState('auto');
   const [isAsking, setIsAsking] = useState(false);
   const [error, setError] = useState('');
+  const [errorStatus, setErrorStatus] = useState(null);
 
   const [studySources, setStudySources] = useState([]);
   const [attachedStudySources, setAttachedStudySources] = useState([]);
@@ -134,6 +139,8 @@ export default function StudyModePage({ recordings = [] }) {
   const playerRef = useRef(null);
   const textareaRef = useRef(null);
   const bottomRef = useRef(null);
+  const transcriptVersionRef = useRef({});
+  const isAskingRef = useRef(false);
 
   const selectedSourceIds = useMemo(
     () => attachedStudySources.map((s) => s.source_id),
@@ -166,8 +173,9 @@ export default function StudyModePage({ recordings = [] }) {
         if (prev && recs.some((r) => r.recording_id === prev)) return prev;
         return recs.length ? recs[recs.length - 1].recording_id : null;
       });
+      onRefreshRecordings?.();
     } catch (_) {}
-  }, []);
+  }, [onRefreshRecordings]);
 
   const loadStudySession = useCallback(async () => {
     setIsLoadingHistory(true);
@@ -201,6 +209,29 @@ export default function StudyModePage({ recordings = [] }) {
     loadStudySession();
   }, [loadStudySession]);
 
+  // Auto-attach a recording when navigated via /study?recording=<id>
+  useEffect(() => {
+    const requestedRecId = (searchParams.get('recording') || '').trim();
+    if (!requestedRecId) return;
+    let active = true;
+    (async () => {
+      try {
+        await attachStudySessionSource('recording', requestedRecId, 'default');
+        if (!active) return;
+        setActiveVideoId(requestedRecId);
+        setRightPanelTab('transcript');
+        await refreshSources();
+      } catch (err) {
+        if (active) setError(err?.message || 'Could not attach selected recording to Study Mode.');
+      } finally {
+        if (active) setSearchParams({}, { replace: true });
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [searchParams, setSearchParams, refreshSources]);
+
   // Poll any active processing recordings attached to Study Mode
   const hasActiveProcessingVideo = attachedRecordings.some(
     (r) => r.status === 'processing' || r.status === 'uploaded'
@@ -217,6 +248,9 @@ export default function StudyModePage({ recordings = [] }) {
           setAttachedRecordings((prev) =>
             prev.map((item) => (item.recording_id === rid ? { ...item, ...st } : item))
           );
+          if (st.status === 'ready' || st.status === 'waiting_for_transcript' || st.status === 'failed') {
+            onRefreshRecordings?.();
+          }
         } catch (_) {}
       }
     };
@@ -224,17 +258,25 @@ export default function StudyModePage({ recordings = [] }) {
     return () => clearInterval(timer);
   }, [hasActiveProcessingVideo, attachedRecordings]);
 
-  // Automatically fetch transcript segments when active recording becomes ready
+  // Automatically fetch transcript segments when active recording becomes ready or re-indexed
   useEffect(() => {
     const rid = activeRecording?.recording_id;
-    if (!rid || activeRecording?.status !== 'ready') return;
-    if (transcriptMap[rid]) return;
+    if (!rid) return;
+    if (activeRecording?.status !== 'ready') {
+      if (transcriptVersionRef.current[rid]) {
+        delete transcriptVersionRef.current[rid];
+      }
+      return;
+    }
+    const versionKey = `${activeRecording?.chunk_count ?? ''}:${activeRecording?.updated_at ?? ''}`;
+    if (transcriptMap[rid] && transcriptVersionRef.current[rid] === versionKey) return;
 
     let cancelled = false;
     setLoadingTranscriptId(rid);
     getRecordingTranscript(rid)
       .then((data) => {
         if (!cancelled) {
+          transcriptVersionRef.current[rid] = versionKey;
           setTranscriptMap((prev) => ({ ...prev, [rid]: data.chunks || [] }));
         }
       })
@@ -245,7 +287,7 @@ export default function StudyModePage({ recordings = [] }) {
     return () => {
       cancelled = true;
     };
-  }, [activeRecording?.recording_id, activeRecording?.status, transcriptMap]);
+  }, [activeRecording?.recording_id, activeRecording?.status, activeRecording?.chunk_count, activeRecording?.updated_at, transcriptMap]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -323,9 +365,11 @@ export default function StudyModePage({ recordings = [] }) {
 
   const handleSubmit = async (overrideQuery = null) => {
     const cleanQ = (typeof overrideQuery === 'string' ? overrideQuery : query).trim();
-    if (!cleanQ || isAsking) return;
+    if (!cleanQ || isAsking || isAskingRef.current) return;
 
+    isAskingRef.current = true;
     setError('');
+    setErrorStatus(null);
     setIsAsking(true);
     const pendingId = `pending-${Date.now()}`;
     setMessages((prev) => [
@@ -370,8 +414,10 @@ export default function StudyModePage({ recordings = [] }) {
       }
     } catch (err) {
       setMessages((prev) => prev.filter((m) => m.id !== pendingId));
+      setErrorStatus(err?.status || null);
       setError(err?.message || 'Failed to get an answer. Please try again.');
     } finally {
+      isAskingRef.current = false;
       setIsAsking(false);
     }
   };
@@ -421,7 +467,17 @@ export default function StudyModePage({ recordings = [] }) {
     textareaRef.current?.focus();
   };
 
-  const starterPrompts = attachedRecordings.length > 0 ? VIDEO_STARTERS : GENERAL_STARTERS;
+  const readyAttachedRecordings = useMemo(
+    () => attachedRecordings.filter((r) => r.status === 'ready'),
+    [attachedRecordings]
+  );
+  const isTranscriptBlockedOnly = Boolean(
+    sourceMode !== 'general_only' &&
+      attachedRecordings.length > 0 &&
+      attachedStudySources.length === 0 &&
+      readyAttachedRecordings.length === 0
+  );
+  const starterPrompts = readyAttachedRecordings.length > 0 ? VIDEO_STARTERS : GENERAL_STARTERS;
   const activeChunks = activeRecording ? transcriptMap[activeRecording.recording_id] || [] : [];
 
   return (
@@ -582,7 +638,7 @@ export default function StudyModePage({ recordings = [] }) {
         {/* AI Study Assistant Column */}
         <div className="study-main-col">
           {error && (
-            <div className="alert alert-danger">
+            <div className={`alert ${errorStatus === 429 ? 'alert-warning' : 'alert-danger'}`}>
               <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
               <div className="alert-body">
                 <p className="alert-message">{error}</p>
@@ -602,30 +658,55 @@ export default function StudyModePage({ recordings = [] }) {
                   <EmptyState
                     icon={<GraduationCap size={26} />}
                     title={
-                      attachedRecordings.length > 0
-                        ? 'Ask questions grounded in your attached lecture'
-                        : 'Ask any academic question or add a video/PDF learning source'
+                      isTranscriptBlockedOnly
+                        ? 'Transcript Required for Recording-Based Study'
+                        : readyAttachedRecordings.length > 0
+                          ? 'Ask questions grounded in your attached lecture'
+                          : 'Ask any academic question or add a video/PDF learning source'
                     }
                     description={
-                      attachedRecordings.length > 0
-                        ? 'Summarize the lecture, build exam notes, generate MCQs, ask about specific timestamps, or visualize ideas as flowcharts.'
-                        : 'Get theorem proofs in LaTeX, labeled biology diagrams, CS flowcharts, PLC block diagrams, or attach a YouTube/TED/MP4 video, PDF, or SRT/VTT transcript.'
+                      isTranscriptBlockedOnly
+                        ? 'The attached video preview is ready, but transcript-grounded summaries, MCQs, search, and timestamp Q&A are locked until you import an .srt / .vtt / pasted transcript (or switch to General Knowledge Only).'
+                        : readyAttachedRecordings.length > 0
+                          ? 'Summarize the lecture, build exam notes, generate MCQs, ask about specific timestamps, or visualize ideas as flowcharts.'
+                          : 'Get theorem proofs in LaTeX, labeled biology diagrams, CS flowcharts, PLC block diagrams, or attach a YouTube/TED/Vimeo/MP4 video, PDF, or SRT/VTT transcript.'
                     }
                   />
-                  <div className="study-starters-grid">
-                    {starterPrompts.map((starter) => (
+                  {isTranscriptBlockedOnly ? (
+                    <div style={{ display: 'flex', justifyContent: 'center', gap: 'var(--space-2)', flexWrap: 'wrap', marginTop: 'var(--space-3)' }}>
+                      {activeRecording && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => openTranscriptImporterForVideo(activeRecording)}
+                        >
+                          <FileText size={13} /> Paste / Upload SRT / VTT
+                        </button>
+                      )}
                       <button
-                        key={starter}
                         type="button"
-                        className="study-starter-btn"
-                        onClick={() => handleSubmit(starter)}
-                        disabled={isAsking}
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setSourceMode('general_only')}
                       >
-                        <Sparkles size={13} color="var(--color-accent-fg)" style={{ flexShrink: 0 }} />
-                        <span>{starter}</span>
+                        Switch to General Knowledge Only
                       </button>
-                    ))}
-                  </div>
+                    </div>
+                  ) : (
+                    <div className="study-starters-grid">
+                      {starterPrompts.map((starter) => (
+                        <button
+                          key={starter}
+                          type="button"
+                          className="study-starter-btn"
+                          onClick={() => handleSubmit(starter)}
+                          disabled={isAsking}
+                        >
+                          <Sparkles size={13} color="var(--color-accent-fg)" style={{ flexShrink: 0 }} />
+                          <span>{starter}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="study-messages-list">
@@ -765,6 +846,22 @@ export default function StudyModePage({ recordings = [] }) {
 
             {/* Quick Modifiers & Follow-up Input */}
             <div className="study-composer-wrap">
+              {isTranscriptBlockedOnly && messages.length > 0 && (
+                <div className="alert alert-warning" style={{ padding: '6px 10px', marginBottom: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                  <span style={{ fontSize: '11px' }}>
+                    <strong>Transcript Required:</strong> Attached video has no transcript yet. Import .srt/.vtt/text to unlock video Q&amp;A.
+                  </span>
+                  {activeRecording && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      onClick={() => openTranscriptImporterForVideo(activeRecording)}
+                    >
+                      Import Transcript
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="study-modifier-bar" aria-label="Quick answer modifiers">
                 {QUICK_MODIFIERS.map((chip) => (
                   <button
@@ -829,6 +926,7 @@ export default function StudyModePage({ recordings = [] }) {
                 recordings={recordings}
                 selectedSourceIds={selectedSourceIds}
                 selectedRecordingIds={selectedRecordingIds}
+                activeRecording={activeRecording}
                 sourceMode={sourceMode}
                 setSourceMode={setSourceMode}
                 onAttachSource={handleAttachSource}
@@ -881,7 +979,7 @@ export default function StudyModePage({ recordings = [] }) {
                     <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                       <FileText size={15} style={{ flexShrink: 0, marginTop: 2 }} />
                       <div className="alert-body">
-                        <p className="alert-title">Video Playable — Requires User-Provided Transcript</p>
+                        <p className="alert-title">Video Playable — Transcript Required</p>
                         <p className="alert-message">
                           {activeRecording.error_message ||
                             'You can watch this video here. Import an .srt/.vtt transcript, paste text, or upload authorized media to unlock transcript search and timestamped Q&A.'}
@@ -906,6 +1004,13 @@ export default function StudyModePage({ recordings = [] }) {
                       >
                         <Upload size={12} /> Upload Study File / Media
                       </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => navigate(`/recordings/${activeRecording.recording_id}`)}
+                      >
+                        <ExternalLink size={12} /> Recording Workspace
+                      </button>
                     </div>
                   </div>
                 )}
@@ -915,6 +1020,9 @@ export default function StudyModePage({ recordings = [] }) {
                     <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                       <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
                       <div className="alert-body">
+                        <p className="alert-title">
+                          {activeRecording.source_url ? 'Download Blocked — Transcript Required' : 'Processing Failed'}
+                        </p>
                         <p className="alert-message">{activeRecording.error_message || 'Source processing failed.'}</p>
                       </div>
                     </div>
@@ -925,6 +1033,13 @@ export default function StudyModePage({ recordings = [] }) {
                         onClick={() => openTranscriptImporterForVideo(activeRecording)}
                       >
                         <FileText size={12} /> Import Transcript Instead
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => navigate(`/recordings/${activeRecording.recording_id}`)}
+                      >
+                        <ExternalLink size={12} /> Recording Workspace
                       </button>
                     </div>
                   </div>

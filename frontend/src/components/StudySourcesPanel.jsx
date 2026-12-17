@@ -28,6 +28,7 @@ import {
   getYouTubeOAuthStatus,
   getYouTubeAuthorizeUrl,
 } from '../api';
+import { StatusBadge } from './RecordingCard';
 
 const STUDY_DOC_EXTS = ['.pdf', '.txt', '.md'];
 const MEDIA_EXTS = ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac'];
@@ -64,6 +65,7 @@ export default function StudySourcesPanel({
   recordings = [],
   selectedSourceIds = [],
   selectedRecordingIds = [],
+  activeRecording = null,
   sourceMode,
   setSourceMode,
   onAttachSource,
@@ -117,8 +119,23 @@ export default function StudySourcesPanel({
       }
       if (initialDraft.title) setTrTitle(initialDraft.title);
       if (initialDraft.recordingId) setTrRecordingId(initialDraft.recordingId);
+    } else if (
+      tab === 'transcript' &&
+      !trRecordingId &&
+      activeRecording &&
+      (activeRecording.status === 'waiting_for_transcript' || activeRecording.status === 'failed')
+    ) {
+      setTrRecordingId(activeRecording.recording_id);
+      if (activeRecording.source_url && !trSourceUrl) setTrSourceUrl(activeRecording.source_url);
+      if (
+        activeRecording.original_filename &&
+        !/^https?:\/\//i.test(activeRecording.original_filename) &&
+        !trTitle
+      ) {
+        setTrTitle(activeRecording.original_filename);
+      }
     }
-  }, [initialDraft, initialTab]);
+  }, [initialDraft, initialTab, tab, activeRecording?.recording_id, activeRecording?.status]);
 
   useEffect(() => {
     getYouTubeOAuthStatus()
@@ -126,7 +143,13 @@ export default function StudySourcesPanel({
       .catch(() => setOauthStatus(null));
   }, []);
 
-  const readyRecordings = (recordings || []).filter((r) => r.status === 'ready');
+  const studyEligibleRecordings = (recordings || []).filter(
+    (r) =>
+      r.status === 'ready' ||
+      r.status === 'waiting_for_transcript' ||
+      Boolean(r.source_url) ||
+      ['youtube', 'ted', 'vimeo'].includes(String(r.platform || '').toLowerCase())
+  );
 
   const attachOrReplace = async (kind, refId, extraMeta = null) => {
     if (replaceTarget && onReplaceSource) {
@@ -325,6 +348,8 @@ export default function StudySourcesPanel({
       });
       setTrFile(null);
       setTrText('');
+      setTrTitle('');
+      setTrSourceUrl('');
       setTrRecordingId('');
       await onSourcesUpdated?.();
       await attachOrReplace('recording', res.recording_id, {
@@ -365,7 +390,7 @@ export default function StudySourcesPanel({
     previewData &&
       !previewData.supported &&
       previewData.playable &&
-      (previewData.platform === 'youtube' || previewData.platform === 'ted')
+      (previewData.platform === 'youtube' || previewData.platform === 'ted' || previewData.platform === 'vimeo')
   );
 
   return (
@@ -397,7 +422,7 @@ export default function StudySourcesPanel({
           { id: 'url', label: 'Video URL', Icon: Link2 },
           { id: 'upload', label: 'PDF / Video / Notes', Icon: FileUp },
           { id: 'transcript', label: 'SRT / VTT / Paste', Icon: FileText },
-          { id: 'library', label: `Library (${studySources.length + readyRecordings.length})`, Icon: Film },
+          { id: 'library', label: `Library (${studySources.length + studyEligibleRecordings.length})`, Icon: Film },
         ].map(({ id, label, Icon }) => (
           <button
             key={id}
@@ -623,6 +648,20 @@ export default function StudySourcesPanel({
       {/* TAB 3: SRT / VTT / Paste Transcript */}
       {tab === 'transcript' && (
         <form onSubmit={handleTranscriptSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
+          {trRecordingId && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '6px 10px', borderRadius: 'var(--radius-md)', background: 'var(--color-accent-subtle)', border: '1px solid var(--color-border-subtle)', fontSize: '11px' }}>
+              <span className="truncate" style={{ color: 'var(--color-text-primary)', fontWeight: 'var(--weight-medium)' }}>
+                Updating existing recording: {trTitle || trSourceUrl || trRecordingId.slice(0, 8)}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setTrRecordingId('')}
+              >
+                Create new instead
+              </button>
+            </div>
+          )}
           <input
             type="text"
             className="input"
@@ -728,14 +767,15 @@ export default function StudySourcesPanel({
 
           <div>
             <p style={{ fontSize: '11px', fontWeight: 'var(--weight-semibold)', color: 'var(--color-text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 6 }}>
-              EchoTrace Videos &amp; Transcripts ({readyRecordings.length})
+              EchoTrace Videos &amp; Transcripts ({studyEligibleRecordings.length})
             </p>
-            {readyRecordings.length === 0 ? (
-              <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>No processed video/transcript recordings yet.</p>
+            {studyEligibleRecordings.length === 0 ? (
+              <p style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>No video/transcript recordings yet.</p>
             ) : (
               <div className="study-source-checklist">
-                {readyRecordings.map((rec) => {
+                {studyEligibleRecordings.map((rec) => {
                   const checked = selectedRecordingIds.includes(rec.recording_id);
+                  const needsTranscript = rec.status !== 'ready';
                   return (
                     <div key={rec.recording_id} className={`study-source-item${checked ? ' selected' : ''}`}>
                       <button
@@ -746,14 +786,32 @@ export default function StudySourcesPanel({
                         {checked ? <CheckSquare size={15} color="var(--color-accent-fg)" /> : <Square size={15} />}
                         <Film size={14} style={{ flexShrink: 0, color: 'var(--color-text-muted)' }} />
                         <div style={{ minWidth: 0, textAlign: 'left', flex: 1 }}>
-                          <div className="truncate" style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)' }}>
-                            {rec.original_filename}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span className="truncate" style={{ fontSize: 'var(--text-xs)', fontWeight: 'var(--weight-medium)', color: 'var(--color-text-primary)', maxWidth: 200 }}>
+                              {rec.original_filename}
+                            </span>
+                            <StatusBadge status={rec.status} processingStage={rec.processing_stage} />
                           </div>
                           <div style={{ fontSize: '11px', color: 'var(--color-text-muted)' }}>
-                            {rec.platform || rec.media_type} · {rec.chunk_count || 0} sections
+                            {rec.platform || rec.media_type} · {rec.chunk_count ? `${rec.chunk_count} sections` : needsTranscript ? 'Transcript needed' : 'Ready'}
                           </div>
                         </div>
                       </button>
+                      {needsTranscript && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => {
+                            setTrRecordingId(rec.recording_id);
+                            setTrSourceUrl(rec.source_url || '');
+                            setTrTitle(/^https?:\/\//i.test(rec.original_filename || '') ? '' : rec.original_filename || '');
+                            setTab('transcript');
+                          }}
+                        >
+                          Import Transcript
+                        </button>
+                      )}
                     </div>
                   );
                 })}

@@ -83,6 +83,23 @@ function extractTedEmbedUrl(urlStr) {
   return null;
 }
 
+function extractVimeoEmbedUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return null;
+  try {
+    const parsed = new URL(urlStr.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host !== 'vimeo.com' && !host.endsWith('.vimeo.com')) return null;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const vidIdx = parts.findIndex((p) => p === 'video');
+    if (vidIdx !== -1 && parts[vidIdx + 1] && /^\d+$/.test(parts[vidIdx + 1])) {
+      return `https://player.vimeo.com/video/${parts[vidIdx + 1]}`;
+    }
+    const numSeg = parts.find((p) => /^\d+$/.test(p));
+    if (numSeg) return `https://player.vimeo.com/video/${numSeg}`;
+  } catch (_) {}
+  return null;
+}
+
 const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, targetSeekTime }, ref) {
   const mediaRef = useRef(null);
   const iframeRef = useRef(null);
@@ -97,21 +114,32 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
   const isTranscript = recording?.media_type === 'transcript';
   const ytVideoId = extractYouTubeVideoId(recording?.source_url);
   const tedEmbedUrl = extractTedEmbedUrl(recording?.source_url);
+  const vimeoEmbedUrl = extractVimeoEmbedUrl(recording?.source_url);
+  const isWaitingOrFailed =
+    recording?.status === 'waiting_for_transcript' ||
+    recording?.status === 'failed';
   const isEmbeddedYouTube = Boolean(
     ytVideoId &&
     (isTranscript ||
-      recording?.status === 'waiting_for_transcript' ||
+      isWaitingOrFailed ||
       recording?.media_type === 'youtube' ||
-      (recording?.status === 'failed' && recording?.platform === 'youtube'))
+      recording?.platform === 'youtube')
   );
   const isEmbeddedTed = Boolean(
     tedEmbedUrl &&
     (isTranscript ||
-      recording?.status === 'waiting_for_transcript' ||
+      isWaitingOrFailed ||
       recording?.media_type === 'ted' ||
-      (recording?.status === 'failed' && recording?.platform === 'ted'))
+      recording?.platform === 'ted')
   );
-  const isEmbeddedMedia = isEmbeddedYouTube || isEmbeddedTed;
+  const isEmbeddedVimeo = Boolean(
+    vimeoEmbedUrl &&
+    (isTranscript ||
+      isWaitingOrFailed ||
+      recording?.media_type === 'vimeo' ||
+      recording?.platform === 'vimeo')
+  );
+  const isEmbeddedMedia = isEmbeddedYouTube || isEmbeddedTed || isEmbeddedVimeo;
   const isVideo = recording?.media_type === 'video';
   const streamUrl =
     recording && !isTranscript && !isEmbeddedMedia
@@ -319,13 +347,24 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
               style={{ width: '100%', height: '100%', border: 0 }}
             />
           </div>
-        ) : tedEmbedUrl ? (
+        ) : isEmbeddedTed ? (
           <div className="player-video-wrap" style={{ background: '#000' }}>
             <iframe
               ref={iframeRef}
               title={recording.original_filename || 'TED Talk Video'}
               src={tedEmbedUrl}
               allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+              allowFullScreen
+              style={{ width: '100%', height: '100%', border: 0 }}
+            />
+          </div>
+        ) : isEmbeddedVimeo ? (
+          <div className="player-video-wrap" style={{ background: '#000' }}>
+            <iframe
+              ref={iframeRef}
+              title={recording.original_filename || 'Vimeo Video'}
+              src={vimeoEmbedUrl}
+              allow="autoplay; fullscreen; picture-in-picture"
               allowFullScreen
               style={{ width: '100%', height: '100%', border: 0 }}
             />
@@ -360,7 +399,9 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexShrink: 0 }}>
               <span className="badge" style={{ fontSize: '10px' }}>
-                {recording?.status === 'waiting_for_transcript' ? 'Embedded Player' : 'Transcript'}
+                {recording?.status === 'waiting_for_transcript' || recording?.status === 'failed'
+                  ? 'Embedded Player'
+                  : 'Transcript'}
               </span>
               {recording.source_url && (
                 <a

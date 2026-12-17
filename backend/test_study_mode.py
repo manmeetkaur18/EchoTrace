@@ -462,6 +462,226 @@ class TestStudyModeUnitAndRouter(unittest.TestCase):
         self.assertEqual(det.status_code, 200)
         self.assertTrue(det.json()["detached"])
 
+    def test_failed_url_preservation_transcript_dedupe_and_unavailable_guard(self):
+        from app.api.media import handle_url_ingestion_fallback
+        from app.services.media_service import (
+            find_recording_by_source_url,
+            get_recording_meta,
+            sanitize_error_message,
+            upsert_recording_meta,
+        )
+        from app.services.url_providers import AVAILABILITY_SUPPORTED
+
+        # Regression: 'restricted' contains substring 'ted' and must never trigger TED licensing error for YouTube
+        yt_msg = sanitize_error_message("This youtube video is private, restricted, or requires account authorization.")
+        self.assertNotIn("TED Talk", yt_msg)
+        ted_msg = sanitize_error_message("TED Talk ingestion is restricted by licensing terms.")
+        self.assertIn("TED Talk", ted_msg)
+
+        client = TestClient(app)
+        sr = client.post(
+            "/api/auth/signup",
+            json={"name": "Fallback Student", "email": "fallback_student@example.com", "password": "FallPass!2026Aa"},
+        )
+        self.assertEqual(sr.status_code, 201)
+        uid = sr.json()["user"]["id"]
+        headers = {"Authorization": f"Bearer {sr.json()['access_token']}"}
+
+        rec_id = "rec-yt-fallback-01"
+        watch_url = "https://www.youtube.com/watch?v=tqQ5fTamIN4"
+        upsert_recording_meta(
+            recording_id=rec_id,
+            original_filename=watch_url,
+            saved_filename=f"{rec_id}.media",
+            media_type="audio",
+            status="processing",
+            processing_stage="downloading_media",
+            source_url=watch_url,
+            platform="youtube",
+            owner_user_id=uid,
+        )
+
+        official = SourceMetadata(
+            url=watch_url,
+            provider="youtube_oembed",
+            platform="youtube",
+            availability=AVAILABILITY_SUPPORTED,
+            title="L1. Introduction to Stack and Queue",
+            thumbnail_url="https://i.ytimg.com/vi/tqQ5fTamIN4/hqdefault.jpg",
+            uploader="take U forward",
+            media_type="video",
+        )
+        with patch("app.services.url_providers.fetch_official_youtube_metadata", return_value=official):
+            preserved = handle_url_ingestion_fallback(
+                rec_id,
+                watch_url,
+                AccessRestrictedError("This youtube video is private, restricted, or requires account authorization."),
+            )
+        self.assertTrue(preserved)
+        meta = get_recording_meta(rec_id)
+        self.assertEqual(meta["status"], "waiting_for_transcript")
+        self.assertEqual(meta["processing_stage"], "requires_user_transcript")
+        self.assertEqual(meta["original_filename"], "L1. Introduction to Stack and Queue")
+        self.assertEqual(meta["source_url"], watch_url)
+        self.assertEqual(meta["platform"], "youtube")
+
+        # Unavailable transcript guard: attaching un-transcribed recording to Study Mode does not invent citations
+        q_blocked = client.post(
+            "/api/study/ask",
+            json={"query": "Summarize this lecture briefly.", "recording_ids": [rec_id]},
+            headers=headers,
+        )
+        self.assertEqual(q_blocked.status_code, 200)
+        jb = q_blocked.json()
+        self.assertIn("Transcript Required", jb["answer"])
+        self.assertFalse(jb["origin_breakdown"]["used_sources"])
+        self.assertEqual(jb["source_citations"], [])
+
+        # Canonical URL matching across youtu.be and youtube.com/watch prevents duplicates during transcript import
+        matched = find_recording_by_source_url(
+            "https://youtu.be/tqQ5fTamIN4",
+            statuses=("failed", "waiting_for_transcript"),
+            owner_user_id=uid,
+        )
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["recording_id"], rec_id)
+
+    def test_rate_limit_classification_backoff_and_context_budget(self):
+        import httpx as real_httpx
+        from groq import APIStatusError, AuthenticationError, RateLimitError
+        from app.services.study_service import (
+            STUDY_MAX_SOURCE_CHARS,
+            STUDY_SYSTEM_PROMPT,
+            StudyAssistantError,
+            _analyze_groq_error,
+            _budget_study_sources,
+            reset_study_rate_limit_guards,
+        )
+
+        reset_study_rate_limit_guards()
+
+        # 1. Verify prompt compaction and source budget keeps TPM requests safe
+        self.assertLess(len(STUDY_SYSTEM_PROMPT), 2500)
+        large_sources = [
+            {"title": f"Doc {i}", "section_label": f"Page {i}", "source_type": "pdf", "text": "alpha beta " * 140}
+            for i in range(12)
+        ]
+        budgeted = _budget_study_sources(large_sources, max_chunks=6)
+        self.assertLessEqual(len(budgeted), 6)
+        self.assertLessEqual(sum(len(s["text"]) for s in budgeted), STUDY_MAX_SOURCE_CHARS)
+
+        req = real_httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+
+        def _make_resp(code, hdrs, msg, err_code="rate_limit_exceeded"):
+            body = {"error": {"message": msg, "type": "requests", "code": err_code}}
+            return real_httpx.Response(code, headers=hdrs, json=body, request=req), body
+
+        # 2. Temporary TPM 429 vs Daily RPD exhaustion vs Billing vs Auth vs Outage classification
+        r_tpm, b_tpm = _make_resp(
+            429,
+            {"retry-after": "2", "x-ratelimit-limit-tokens": "8000", "x-ratelimit-remaining-tokens": "0"},
+            "Rate limit reached for model openai/gpt-oss-20b on tokens per minute (TPM). Try again in 2s.",
+        )
+        d_tpm = _analyze_groq_error(RateLimitError("429 TPM", response=r_tpm, body=b_tpm))
+        self.assertEqual(d_tpm["category"], "temporary_tpm_rate_limit")
+        self.assertTrue(d_tpm["retryable"])
+        self.assertEqual(d_tpm["retry_after_seconds"], 2.0)
+
+        r_rpd, b_rpd = _make_resp(
+            429,
+            {
+                "x-ratelimit-limit-requests": "100",
+                "x-ratelimit-remaining-requests": "0",
+                "x-ratelimit-reset-requests": "20h0m0s",
+            },
+            "Rate limit reached on requests per day (RPD): Limit 100, Used 100.",
+        )
+        d_rpd = _analyze_groq_error(RateLimitError("429 RPD", response=r_rpd, body=b_rpd))
+        self.assertEqual(d_rpd["category"], "daily_quota_exhausted")
+        self.assertFalse(d_rpd["retryable"])
+        self.assertIn("20h0m0s", d_rpd["user_message"])
+
+        r_auth, b_auth = _make_resp(401, {}, "Invalid API Key gsk_secret123456", err_code="invalid_api_key")
+        d_auth = _analyze_groq_error(AuthenticationError("401", response=r_auth, body=b_auth))
+        self.assertEqual(d_auth["category"], "invalid_api_key")
+        self.assertEqual(d_auth["client_status"], 503)  # must not send 401 to frontend auth interceptor
+        self.assertNotIn("gsk_secret123456", d_auth["safe_message"])
+
+        r_bill, b_bill = _make_resp(402, {}, "Insufficient quota billing balance exceeded.", err_code="insufficient_quota")
+        d_bill = _analyze_groq_error(APIStatusError("402", response=r_bill, body=b_bill))
+        self.assertEqual(d_bill["category"], "billing_quota_exhausted")
+        self.assertFalse(d_bill["retryable"])
+        self.assertEqual(d_bill["client_status"], 402)
+
+        client = TestClient(app)
+        sr = client.post(
+            "/api/auth/signup",
+            json={"name": "RL Student", "email": "rl_student@example.com", "password": "RatePass!2026Aa"},
+        )
+        self.assertEqual(sr.status_code, 201)
+        headers = {"Authorization": f"Bearer {sr.json()['access_token']}"}
+
+        # 3. Controlled exponential backoff honoring Retry-After succeeds after transient 429
+        ok_comp = MagicMock()
+        ok_comp.choices = [
+            MagicMock(
+                message=MagicMock(
+                    content=json.dumps({
+                        "subject": "general",
+                        "answer": "Backoff recovered.",
+                        "used_source_indices": [],
+                        "abstain_sources": False,
+                        "used_general_knowledge": True,
+                        "diagram": {"type": "none"},
+                    })
+                )
+            )
+        ]
+        transient_err = RateLimitError("429 TPM", response=r_tpm, body=b_tpm)
+        mock_groq = MagicMock()
+        mock_groq.chat.completions.create.side_effect = [transient_err, ok_comp]
+
+        with patch("app.services.study_service.get_groq_client", return_value=mock_groq), \
+             patch("app.services.study_service.time.sleep") as mock_sleep:
+            res_ok = client.post(
+                "/api/study/ask",
+                json={"query": "Explain Newton's first law briefly."},
+                headers=headers,
+            )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertIn("Backoff recovered", res_ok.json()["answer"])
+        self.assertEqual(mock_groq.chat.completions.create.call_count, 2)
+        self.assertGreaterEqual(mock_sleep.call_args[0][0], 2.0)
+
+        # 4. Daily quota exhaustion fails fast (single API attempt, returns HTTP 429 + clear message)
+        reset_study_rate_limit_guards()
+        mock_daily = MagicMock()
+        mock_daily.chat.completions.create.side_effect = RateLimitError("429 RPD", response=r_rpd, body=b_rpd)
+        with patch("app.services.study_service.get_groq_client", return_value=mock_daily), \
+             patch("app.services.study_service.time.sleep") as mock_sleep2:
+            res_daily = client.post(
+                "/api/study/ask",
+                json={"query": "What is entropy?"},
+                headers=headers,
+            )
+        self.assertEqual(res_daily.status_code, 429)
+        self.assertIn("Daily AI Study Tutor request quota", res_daily.json()["detail"])
+        self.assertEqual(mock_daily.chat.completions.create.call_count, 1)
+        mock_sleep2.assert_not_called()
+
+        # 5. Auth error returns HTTP 503 with key configuration message (does not return 401)
+        reset_study_rate_limit_guards()
+        mock_auth = MagicMock()
+        mock_auth.chat.completions.create.side_effect = AuthenticationError("401", response=r_auth, body=b_auth)
+        with patch("app.services.study_service.get_groq_client", return_value=mock_auth):
+            res_auth = client.post(
+                "/api/study/ask",
+                json={"query": "Define momentum."},
+                headers=headers,
+            )
+        self.assertEqual(res_auth.status_code, 503)
+        self.assertIn("GROQ_API_KEY", res_auth.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

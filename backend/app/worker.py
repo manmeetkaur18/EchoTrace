@@ -39,7 +39,7 @@ def is_embedded_worker_enabled() -> bool:
 def process_single_job(job: Dict[str, Any]) -> None:
     """Executes one claimed SQLite processing job cleanly and reports durable status."""
     from app.api.media import (
-        handle_blocked_youtube_ingestion,
+        handle_url_ingestion_fallback,
         run_ingestion_background,
         run_transcript_ingestion_background,
         run_url_ingestion_background,
@@ -105,32 +105,17 @@ def process_single_job(job: Dict[str, Any]) -> None:
     except Exception as exc:
         from app.services.url_ingestion_service import extract_youtube_video_id
         from app.services.url_providers import (
-            AccessRestrictedError,
-            ServerBlockedError,
             extract_ted_talk_slug,
+            extract_vimeo_video_id,
             fetch_official_youtube_metadata,
             fetch_ted_oembed_metadata,
+            fetch_vimeo_oembed_metadata,
         )
 
         if job_type == "url_ingest":
             raw_url = str(payload.get("url") or "")
-            if isinstance(exc, ServerBlockedError) and handle_blocked_youtube_ingestion(recording_id, raw_url):
-                complete_job(job_id)
-                return
-            if extract_ted_talk_slug(raw_url) and isinstance(exc, (ServerBlockedError, AccessRestrictedError)):
-                ted_meta = fetch_ted_oembed_metadata(raw_url)
-                upsert_recording_meta(
-                    recording_id=recording_id,
-                    original_filename=ted_meta.title if ted_meta and ted_meta.title else None,
-                    thumbnail_url=ted_meta.thumbnail_url if ted_meta else None,
-                    media_type="ted",
-                    platform="ted",
-                    source_url=raw_url,
-                    status="waiting_for_transcript",
-                    processing_stage="requires_user_transcript",
-                    error_message=sanitize_error_message(exc),
-                )
-                complete_job(job_id, stage_detail="Requires user-provided transcript")
+            if handle_url_ingestion_fallback(recording_id, raw_url, exc):
+                complete_job(job_id, stage_detail="Transcript Required")
                 return
 
         retryable = bool(isinstance(exc, URLSourceError) and getattr(exc, "retryable", False))
@@ -143,17 +128,33 @@ def process_single_job(job: Dict[str, Any]) -> None:
         if job_type in ("url_ingest", "youtube_transcript"):
             if job_type == "url_ingest":
                 cleanup_ytdlp_staging_dir(recording_id)
+            raw_url = str(payload.get("url") or "")
             enriched_title = None
             enriched_thumb = None
             enriched_dur = None
+            detected_platform = None
             try:
-                vid = extract_youtube_video_id(str(payload.get("url") or ""))
+                vid = extract_youtube_video_id(raw_url)
                 if vid:
+                    detected_platform = "youtube"
                     official = fetch_official_youtube_metadata(vid)
                     if official and official.title:
                         enriched_title = official.title
                         enriched_thumb = official.thumbnail_url
                         enriched_dur = official.duration_seconds
+                elif extract_ted_talk_slug(raw_url):
+                    detected_platform = "ted"
+                    ted_meta = fetch_ted_oembed_metadata(raw_url)
+                    if ted_meta:
+                        enriched_title = ted_meta.title
+                        enriched_thumb = ted_meta.thumbnail_url
+                elif extract_vimeo_video_id(raw_url):
+                    detected_platform = "vimeo"
+                    vimeo_meta = fetch_vimeo_oembed_metadata(raw_url)
+                    if vimeo_meta:
+                        enriched_title = vimeo_meta.title
+                        enriched_thumb = vimeo_meta.thumbnail_url
+                        enriched_dur = vimeo_meta.duration_seconds
             except Exception:
                 pass
             upsert_recording_meta(
@@ -161,6 +162,8 @@ def process_single_job(job: Dict[str, Any]) -> None:
                 original_filename=enriched_title,
                 duration_seconds=enriched_dur,
                 thumbnail_url=enriched_thumb,
+                source_url=raw_url or None,
+                platform=detected_platform,
                 status="failed",
                 processing_stage="failed",
                 error_message=safe_msg,

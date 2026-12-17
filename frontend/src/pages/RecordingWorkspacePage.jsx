@@ -13,6 +13,7 @@ import {
   Maximize2,
   FileText,
   Upload,
+  GraduationCap,
 } from 'lucide-react';
 import MediaPlayer from '../components/MediaPlayer';
 import TranscriptViewer from '../components/TranscriptViewer';
@@ -158,19 +159,19 @@ export default function RecordingWorkspacePage({
     };
   }, [id]);
 
-  // Ensure transcript always loads whenever recording enters 'ready' (even if updated by App global poll)
+  // Ensure transcript always loads whenever recording enters 'ready' (including fast in-place transcript imports)
   const activeRecId = currentRecording?.recording_id;
   const activeRecStatus = currentRecording?.status;
   useEffect(() => {
     if (!id || activeRecId !== id) return;
     if (activeRecStatus === 'ready') {
-      loadTranscript(id);
+      loadTranscript(id, transcriptChunks.length === 0);
     } else if (activeRecStatus && activeRecStatus !== 'ready') {
       loadedTranscriptIdRef.current = null;
       setTranscriptChunks([]);
       setTranscriptError('');
     }
-  }, [id, activeRecId, activeRecStatus, loadTranscript]);
+  }, [id, activeRecId, activeRecStatus, currentRecording?.chunk_count, loadTranscript]);
 
   // Polling if recording is actively processing (depends only on id & status so progress ticks don't reset the timer)
   useEffect(() => {
@@ -347,6 +348,15 @@ export default function RecordingWorkspacePage({
             </span>
           </div>
 
+          {currentRecording.status === 'ready' && (
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => navigate(`/study?recording=${currentRecording.recording_id}`)}
+              title="Open this recording in Study Mode"
+            >
+              <GraduationCap size={14} /> Study Mode
+            </button>
+          )}
           <button
             className="btn btn-ghost btn-icon btn-sm"
             style={{ color: 'var(--color-danger)' }}
@@ -391,16 +401,16 @@ export default function RecordingWorkspacePage({
         </div>
       )}
 
-      {/* Waiting for Transcript Banner */}
+      {/* Waiting for Transcript / Transcript Required Banner */}
       {currentRecording.status === 'waiting_for_transcript' && (
         <div className="alert alert-warning animate-fade-up" style={{ flexShrink: 0, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
             <FileText size={18} style={{ flexShrink: 0 }} />
             <div className="alert-body">
-              <p className="alert-title">Waiting for Transcript</p>
+              <p className="alert-title">Transcript Required — Embedded Playback Available</p>
               <p className="alert-message">
                 {currentRecording.error_message ||
-                  'YouTube playback is available through the embedded player. Connect Google OAuth captions for videos you manage, import a transcript (.srt/.vtt/text), or upload the video directly.'}
+                  'Embedded playback is preserved. Import an .srt/.vtt transcript, paste text, or upload the video directly to unlock Ask AI, Search & Q&A, and Study Mode.'}
               </p>
             </div>
           </div>
@@ -422,6 +432,12 @@ export default function RecordingWorkspacePage({
                 <FileText size={12} /> Import Transcript Instead
               </button>
             )}
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={() => navigate(`/study?recording=${currentRecording.recording_id}`)}
+            >
+              <GraduationCap size={12} /> Open in Study Mode
+            </button>
             {onOpenFileUpload && (
               <button
                 className="btn btn-secondary btn-sm"
@@ -446,7 +462,9 @@ export default function RecordingWorkspacePage({
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
             <AlertTriangle size={18} style={{ flexShrink: 0 }} />
             <div className="alert-body">
-              <p className="alert-title">Processing Failed</p>
+              <p className="alert-title">
+                {currentRecording.source_url ? 'Download Blocked — Transcript Required' : 'Processing Failed'}
+              </p>
               <p className="alert-message">{currentRecording.error_message || 'We could not finish preparing this recording.'}</p>
             </div>
           </div>
@@ -461,7 +479,7 @@ export default function RecordingWorkspacePage({
                 <RefreshCw size={12} /> Retry Import
               </button>
             )}
-            {(currentRecording.source_url || currentRecording.platform === 'youtube') && onOpenTranscriptImport && (
+            {(currentRecording.source_url || currentRecording.platform === 'youtube' || currentRecording.platform === 'ted' || currentRecording.platform === 'vimeo') && onOpenTranscriptImport && (
               <button
                 className="btn btn-primary btn-sm"
                 onClick={() =>
@@ -478,7 +496,13 @@ export default function RecordingWorkspacePage({
                 <FileText size={12} /> Import Transcript Instead
               </button>
             )}
-            {(currentRecording.source_url || currentRecording.platform === 'youtube') && onOpenFileUpload && (
+            <button
+              className="btn btn-secondary btn-sm"
+              onClick={() => navigate(`/study?recording=${currentRecording.recording_id}`)}
+            >
+              <GraduationCap size={12} /> Open in Study Mode
+            </button>
+            {(currentRecording.source_url || currentRecording.platform === 'youtube' || currentRecording.platform === 'ted' || currentRecording.platform === 'vimeo') && onOpenFileUpload && (
               <button
                 className="btn btn-secondary btn-sm"
                 onClick={onOpenFileUpload}

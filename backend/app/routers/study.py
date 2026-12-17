@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.dependencies.auth import get_current_user
 from app.services.study_service import (
+    StudyAssistantError,
     ask_study_assistant,
     clear_study_history,
     delete_study_message,
@@ -97,6 +98,15 @@ def study_ask_endpoint(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
     except HTTPException:
         raise
+    except StudyAssistantError as study_err:
+        headers = {}
+        if study_err.http_status == 429 and study_err.retry_after_seconds is not None:
+            headers["Retry-After"] = str(max(1, int(round(study_err.retry_after_seconds))))
+        raise HTTPException(
+            status_code=study_err.http_status,
+            detail=study_err.user_message,
+            headers=headers or None,
+        ) from study_err
     except Exception as exc:
         logger.exception("Study Mode ask failed: %s", type(exc).__name__)
         if str(exc).startswith("RATE_LIMIT:"):

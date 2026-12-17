@@ -124,7 +124,7 @@ export default function RecordingsPage({
               <option value="all">All Statuses</option>
               <option value="ready">Ready</option>
               <option value="processing">Processing</option>
-              <option value="waiting_for_transcript">Waiting for transcript</option>
+              <option value="waiting_for_transcript">Transcript Required</option>
               <option value="failed">Failed</option>
             </select>
 

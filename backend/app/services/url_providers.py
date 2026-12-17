@@ -202,6 +202,10 @@ class SourceMetadata:
                 slug = extract_ted_talk_slug(self.url or "")
                 if slug:
                     self.embed_url = f"https://embed.ted.com/talks/{slug}"
+            elif self.platform == "vimeo" and self.availability != AVAILABILITY_UNSUPPORTED:
+                vid = extract_vimeo_video_id(self.url or "")
+                if vid:
+                    self.embed_url = f"https://player.vimeo.com/video/{vid}"
         if not self.playable:
             if self.embed_url and self.availability != AVAILABILITY_UNSUPPORTED:
                 self.playable = True
@@ -211,7 +215,7 @@ class SourceMetadata:
             if self.availability == AVAILABILITY_SUPPORTED and self.provider in ("supadata", "supadata_transcript"):
                 self.state_label = "Transcript available"
             elif self.availability in (AVAILABILITY_ACCESS_RESTRICTED, AVAILABILITY_SERVER_BLOCKED) and self.playable:
-                self.state_label = "Requires user-provided transcript"
+                self.state_label = "Transcript Required"
             elif self.availability == AVAILABILITY_SUPPORTED:
                 self.state_label = "Metadata retrieved"
             else:
@@ -307,11 +311,89 @@ def fetch_ted_oembed_metadata(url: str) -> Optional[SourceMetadata]:
         media_type="ted",
         embed_url=embed_url,
         playable=True,
-        state_label="Requires user-provided transcript",
+        state_label="Transcript Required",
         reason=(
             "TED Talk automated ingestion is restricted by licensing or host terms. Playback uses the official "
             "TED embedded player where permitted — import an authorized transcript (.srt, .vtt, or pasted text) "
             "or upload authorized media/notes directly."
+        ),
+    )
+
+
+def extract_vimeo_video_id(url: str) -> Optional[str]:
+    """Extracts a numeric Vimeo video ID from vimeo.com/... or player.vimeo.com/video/... URLs."""
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return None
+    host = _normalize_host(parsed.hostname)
+    if host not in ("vimeo.com", "player.vimeo.com") and not host.endswith(".vimeo.com"):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    for idx, seg in enumerate(parts):
+        if seg == "video" and idx + 1 < len(parts) and parts[idx + 1].isdigit():
+            return parts[idx + 1]
+    for seg in parts:
+        if seg.isdigit():
+            return seg
+    return None
+
+
+def fetch_vimeo_oembed_metadata(url: str) -> Optional[SourceMetadata]:
+    """Retrieves public Vimeo title, thumbnail, duration, and embed URL via Vimeo oEmbed."""
+    vid = extract_vimeo_video_id(url)
+    if not vid:
+        return None
+    canonical = f"https://vimeo.com/{vid}"
+    try:
+        with httpx.Client(trust_env=False, timeout=8.0) as client:
+            resp = client.get(
+                "https://vimeo.com/api/oembed.json",
+                params={"url": canonical},
+                headers={"Accept": "application/json"},
+            )
+    except Exception as exc:
+        logger.debug("Vimeo oEmbed lookup failed for '%s': %s", canonical, exc)
+        return None
+
+    if resp.status_code == 404:
+        return SourceMetadata(
+            url=canonical,
+            provider="vimeo_oembed",
+            platform="vimeo",
+            availability=AVAILABILITY_ACCESS_RESTRICTED,
+            media_type="vimeo",
+            playable=False,
+            reason="This Vimeo video could not be found or is unavailable.",
+        )
+    if resp.status_code != 200:
+        return None
+
+    data = resp.json() or {}
+    thumb = data.get("thumbnail_url")
+    if isinstance(thumb, str) and not thumb.startswith(("http://", "https://")):
+        thumb = None
+    dur_raw = data.get("duration")
+    dur = float(dur_raw) if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool) and dur_raw > 0 else None
+
+    return SourceMetadata(
+        url=canonical,
+        provider="vimeo_oembed",
+        platform="vimeo",
+        availability=AVAILABILITY_ACCESS_RESTRICTED,
+        title=str(data.get("title") or "").strip() or None,
+        thumbnail_url=thumb,
+        uploader=str(data.get("author_name") or "").strip() or None,
+        duration_seconds=dur,
+        media_type="vimeo",
+        embed_url=f"https://player.vimeo.com/video/{vid}",
+        playable=True,
+        state_label="Transcript Required",
+        reason=(
+            "Vimeo automated download was restricted by the host. Playback uses the Vimeo embedded player where permitted — "
+            "import an authorized transcript (.srt, .vtt, or pasted text) or upload the video file directly."
         ),
     )
 
@@ -515,6 +597,15 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
             )
         return ServerBlockedError(
             f"{platform.capitalize()} blocked automated server access from this host. Upload the media file directly."
+        )
+
+    if platform == "youtube" and any(k in low for k in ("http error 403", "use --cookies", "cookies-from-browser")) and not any(
+        k in low for k in ("private video", "members-only", "members only", "requires payment", "age-restricted")
+    ):
+        return ServerBlockedError(
+            "YouTube blocked automated server media download for this stream (HTTP 403 / cookie check). "
+            "Embedded YouTube playback remains available — import an authorized transcript (.srt, .vtt, or pasted text) "
+            "or upload the video file directly."
         )
 
     # 2. Private, authentication, paywall, age, or geo-restriction
@@ -1945,6 +2036,10 @@ class URLSourceResolver:
                         "or upload authorized media directly."
                     )
                     return ted_meta
+            if platform == "vimeo":
+                vimeo_meta = fetch_vimeo_oembed_metadata(safe_url)
+                if vimeo_meta is not None:
+                    return vimeo_meta
             return SourceMetadata(
                 url=safe_url,
                 provider=provider.name,

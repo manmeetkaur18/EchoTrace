@@ -91,7 +91,11 @@ export default function SearchPage({ recordings }) {
         <EmptyState
           icon={<Search size={28} />}
           title="No ready recordings to search yet"
-          description="Add a recording or import a transcript first. Once processing completes, you can search phrases and ask AI here."
+          description={
+            recordings.some((r) => r.status === 'waiting_for_transcript' || r.status === 'failed')
+              ? 'You have URL recordings awaiting a transcript in My Recordings. Open a recording and click Import Transcript Instead (.srt, .vtt, or pasted text) to unlock Search & Ask AI.'
+              : 'Add a recording or import a transcript first. Once processing completes, you can search phrases and ask AI here.'
+          }
         >
           <button className="btn btn-primary" onClick={() => navigate('/recordings')}>
             Go to Recordings
