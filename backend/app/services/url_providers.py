@@ -184,7 +184,38 @@ class SourceMetadata:
     is_live: bool = False
     reason: Optional[str] = None
     extractor_key: Optional[str] = None
+    embed_url: Optional[str] = None
+    playable: bool = False
+    state_label: Optional[str] = None
     raw_info: Dict[str, Any] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.embed_url:
+            if self.platform == "youtube" and self.availability != AVAILABILITY_ACCESS_RESTRICTED:
+                m_yt = re.search(r"[?&]v=([\w-]{11})", self.url or "") or re.search(
+                    r"(?:youtu\.be/|youtube\.com/(?:shorts|live|embed|v)/)([\w-]{11})",
+                    self.url or "",
+                )
+                if m_yt:
+                    self.embed_url = f"https://www.youtube-nocookie.com/embed/{m_yt.group(1)}?enablejsapi=1&rel=0"
+            elif self.platform == "ted" and self.availability != AVAILABILITY_UNSUPPORTED:
+                slug = extract_ted_talk_slug(self.url or "")
+                if slug:
+                    self.embed_url = f"https://embed.ted.com/talks/{slug}"
+        if not self.playable:
+            if self.embed_url and self.availability != AVAILABILITY_UNSUPPORTED:
+                self.playable = True
+            elif self.platform == "direct" and self.availability == AVAILABILITY_SUPPORTED:
+                self.playable = True
+        if not self.state_label:
+            if self.availability == AVAILABILITY_SUPPORTED and self.provider in ("supadata", "supadata_transcript"):
+                self.state_label = "Transcript available"
+            elif self.availability in (AVAILABILITY_ACCESS_RESTRICTED, AVAILABILITY_SERVER_BLOCKED) and self.playable:
+                self.state_label = "Requires user-provided transcript"
+            elif self.availability == AVAILABILITY_SUPPORTED:
+                self.state_label = "Metadata retrieved"
+            else:
+                self.state_label = "Failed"
 
     def to_preview_dict(self) -> Dict[str, Any]:
         return {
@@ -199,8 +230,90 @@ class SourceMetadata:
             "duration_seconds": self.duration_seconds,
             "media_type": self.media_type,
             "is_live": self.is_live,
+            "embed_url": self.embed_url,
+            "playable": self.playable,
+            "state_label": self.state_label,
             "reason": self.reason,
         }
+
+
+def extract_ted_talk_slug(url: str) -> Optional[str]:
+    """Extracts the canonical TED Talk slug from a ted.com/talks/... URL."""
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return None
+    host = _normalize_host(parsed.hostname)
+    if host != "ted.com" and not host.endswith(".ted.com"):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 2 and parts[0].lower() == "talks":
+        slug = re.sub(r"[^A-Za-z0-9_.-]", "", parts[1])
+        return slug or None
+    return None
+
+
+def fetch_ted_oembed_metadata(url: str) -> Optional[SourceMetadata]:
+    """Retrieves TED Talk metadata and embeddable player info via TED's public oEmbed endpoint."""
+    slug = extract_ted_talk_slug(url)
+    if not slug:
+        return None
+    canonical = f"https://www.ted.com/talks/{slug}"
+    try:
+        with httpx.Client(trust_env=False, timeout=8.0) as client:
+            resp = client.get(
+                "https://www.ted.com/services/v1/oembed.json",
+                params={"url": canonical},
+                headers={"Accept": "application/json"},
+            )
+    except Exception as exc:
+        logger.warning("TED oEmbed lookup failed for '%s': %s", canonical, exc)
+        return None
+
+    if resp.status_code == 404:
+        return SourceMetadata(
+            url=canonical,
+            provider="ted_oembed",
+            platform="ted",
+            availability=AVAILABILITY_ACCESS_RESTRICTED,
+            media_type="ted",
+            playable=False,
+            reason="This TED talk could not be found or is unavailable.",
+        )
+    if resp.status_code != 200:
+        return None
+
+    data = resp.json() or {}
+    embed_url = f"https://embed.ted.com/talks/{slug}"
+    html_str = str(data.get("html") or "")
+    m_iframe = re.search(r'src=["\'](https://embed\.ted\.com/[^"\']+)["\']', html_str, re.IGNORECASE)
+    if m_iframe:
+        embed_url = m_iframe.group(1)
+
+    thumb = data.get("thumbnail_url")
+    if isinstance(thumb, str) and not thumb.startswith(("http://", "https://")):
+        thumb = None
+
+    return SourceMetadata(
+        url=str(data.get("url") or canonical),
+        provider="ted_oembed",
+        platform="ted",
+        availability=AVAILABILITY_ACCESS_RESTRICTED,
+        title=str(data.get("title") or "").strip() or None,
+        thumbnail_url=thumb,
+        uploader=str(data.get("author_name") or "").strip() or None,
+        media_type="ted",
+        embed_url=embed_url,
+        playable=True,
+        state_label="Requires user-provided transcript",
+        reason=(
+            "TED Talk automated ingestion is restricted by licensing or host terms. Playback uses the official "
+            "TED embedded player where permitted — import an authorized transcript (.srt, .vtt, or pasted text) "
+            "or upload authorized media/notes directly."
+        ),
+    )
 
 
 @dataclass
@@ -424,6 +537,15 @@ def _classify_ytdlp_error(stderr_text: str, platform: str) -> URLSourceError:
         "geo-restricted",
         "blocked it in your country",
     )):
+        if platform == "ted" and (
+            any(k in low for k in ("licensing", "terms", "http error 403", "forbidden", "restricted", "sign in"))
+        ):
+            return AccessRestrictedError(
+                "TED Talk automated ingestion is restricted by licensing or host access terms. Playback uses the "
+                "official TED embedded player where permitted — import an authorized transcript (.srt, .vtt, or pasted text) "
+                "or upload authorized media/notes directly."
+            )
+
         return AccessRestrictedError(
             f"This {platform} video is private, restricted, or requires account authorization."
         )
@@ -1807,6 +1929,22 @@ class URLSourceResolver:
                             is_live=False,
                             reason=str(src_err),
                         )
+            if platform == "ted":
+                ted_meta = fetch_ted_oembed_metadata(safe_url)
+                if ted_meta is not None:
+                    if ted_meta.reason and src_err.availability in (
+                        AVAILABILITY_ACCESS_RESTRICTED,
+                        AVAILABILITY_SERVER_BLOCKED,
+                        AVAILABILITY_TEMPORARILY_UNAVAILABLE,
+                    ):
+                        return ted_meta
+                    ted_meta.availability = src_err.availability
+                    ted_meta.reason = (
+                        "TED Talk automated ingestion is restricted by licensing or host access terms. "
+                        "Use the embedded TED player alongside Import Transcript (.srt, .vtt, or pasted text) "
+                        "or upload authorized media directly."
+                    )
+                    return ted_meta
             return SourceMetadata(
                 url=safe_url,
                 provider=provider.name,

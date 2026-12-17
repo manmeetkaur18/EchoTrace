@@ -591,7 +591,8 @@ export default function UploadDialog({
 
   const isServerBlockedError = Boolean(
     previewData?.availability === 'server_blocked' ||
-    (urlError && /restricts automated (access|server downloads)|blocked server access|confirm you're not a bot/i.test(urlError))
+    (previewData?.platform === 'ted' && previewData?.playable && !previewData?.supported) ||
+    (urlError && /restricts automated (access|server downloads)|blocked server access|confirm you're not a bot|ted talk.*restricted|licensing or host/i.test(urlError))
   );
 
   return (
@@ -913,7 +914,7 @@ export default function UploadDialog({
                         <span className="badge badge-ready" style={{ fontSize: 10 }}>
                           <CheckCircle2 size={10} /> {previewData.provider === 'supadata' ? 'Transcript Ready' : 'Supported'}
                         </span>
-                      ) : previewData.availability === 'server_blocked' && previewData.platform === 'youtube' ? (
+                      ) : (previewData.availability === 'server_blocked' || previewData.playable) && (previewData.platform === 'youtube' || previewData.platform === 'ted') ? (
                         <span className="badge badge-processing" style={{ fontSize: 10 }}>
                           <FileText size={10} /> Embed + Transcript Mode
                         </span>
@@ -972,7 +973,7 @@ export default function UploadDialog({
                       >
                         <FileText size={12} /> Import Transcript Instead
                       </button>
-                      {(quickHint === 'youtube' || previewData?.platform === 'youtube') && (
+                      {(quickHint === 'youtube' || previewData?.platform === 'youtube' || previewData?.platform === 'ted') && (
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
@@ -1066,7 +1067,7 @@ export default function UploadDialog({
                     Supported URL Sources (up to {maxUrlSizeMb} MB / {maxDurationHoursLabel})
                   </p>
                   <p>
-                    Direct MP4, WebM, MP3, WAV, M4A, OGG, and FLAC URLs, plus Vimeo, TED, public HLS/DASH streams, and Podcast RSS feeds import directly. For YouTube links: playback is available through the embedded player, authorized captions can be retrieved for videos you manage, and other videos require an imported transcript or direct file upload.
+                    Direct MP4, WebM, MP3, WAV, M4A, OGG, and FLAC URLs, plus Vimeo, public HLS/DASH streams, and Podcast RSS feeds import directly. YouTube &amp; TED support embedded playback alongside authorized transcripts (.srt, .vtt, pasted text, or Google OAuth captions for videos you manage) or direct media file upload.
                   </p>
                 </div>
               </div>

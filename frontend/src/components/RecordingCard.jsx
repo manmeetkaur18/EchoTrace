@@ -43,15 +43,17 @@ export const STAGE_LABELS = {
   fetching_metadata: 'Metadata retrieved',
   fetching_video: 'Metadata retrieved',
   fetching_transcript: 'Fetching transcript',
-  processing_transcript: 'Processing transcript',
-  transcript_available: 'Processing transcript',
-  waiting_for_transcript: 'Waiting for transcript',
+  video_playable: 'Video playable',
+  requires_user_transcript: 'Requires user-provided transcript',
+  processing_transcript: 'Transcript processing',
+  transcript_available: 'Transcript available',
+  waiting_for_transcript: 'Requires user-provided transcript',
   downloading_media: 'Downloading media',
   downloading: 'Downloading media',
   normalizing_media: 'Extracting audio',
   extracting_audio: 'Extracting audio',
   transcribing: 'Transcribing',
-  chunking_transcript: 'Processing transcript',
+  chunking_transcript: 'Transcript processing',
   generating_embeddings: 'Indexing',
   indexing: 'Indexing',
   indexing_transcript: 'Indexing',
@@ -65,7 +67,7 @@ export const STAGE_LABELS = {
 export function StatusBadge({ status, processingStage }) {
   const cfg = STATUS_CONFIG[status] || { label: status, className: 'badge-default', Icon: null };
   const { Icon } = cfg;
-  const label = status === 'processing' && processingStage && STAGE_LABELS[processingStage]
+  const label = (status === 'processing' || status === 'waiting_for_transcript') && processingStage && STAGE_LABELS[processingStage]
     ? STAGE_LABELS[processingStage]
     : cfg.label;
   return (

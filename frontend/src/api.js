@@ -980,3 +980,171 @@ export async function disconnectYouTubeOAuth() {
   }
   return await res.json();
 }
+
+/**
+ * Queries the EchoTrace Student Study Mode AI tutor.
+ */
+export async function askStudyQuestion({
+  query,
+  subject = 'auto',
+  sourceIds = [],
+  recordingIds = [],
+  sourceMode = 'auto',
+  includeReferences = null,
+  sessionId = 'default',
+}) {
+  const res = await authFetch(`${API_BASE_URL}/api/study/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    timeoutMs: 90000,
+    body: JSON.stringify({
+      query,
+      subject,
+      source_ids: sourceIds,
+      recording_ids: recordingIds,
+      source_mode: sourceMode,
+      include_references: includeReferences,
+      session_id: sessionId,
+    }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Study Mode could not generate an answer');
+  }
+  return await res.json();
+}
+
+export async function getStudyHistory(sessionId = 'default', limit = 50, offset = 0) {
+  const params = new URLSearchParams({
+    session_id: sessionId,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const res = await authFetch(`${API_BASE_URL}/api/study/history?${params.toString()}`);
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to load Study Mode history');
+  }
+  return await res.json();
+}
+
+export async function clearStudyHistory(sessionId = 'default') {
+  const params = new URLSearchParams({ session_id: sessionId });
+  const res = await authFetch(`${API_BASE_URL}/api/study/history?${params.toString()}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to clear Study Mode conversation');
+  }
+  return await res.json();
+}
+
+export async function deleteStudyHistoryItem(messageId) {
+  const res = await authFetch(`${API_BASE_URL}/api/study/history/${encodeURIComponent(messageId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to delete Study Mode message');
+  }
+  return await res.json();
+}
+
+export async function listStudySources() {
+  const res = await authFetch(`${API_BASE_URL}/api/study/sources`);
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to load study materials');
+  }
+  return await res.json();
+}
+
+export async function uploadStudySource(file, title = null) {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (title) {
+    formData.append('title', title);
+  }
+  const res = await authFetch(`${API_BASE_URL}/api/study/sources/upload`, {
+    method: 'POST',
+    timeoutMs: 90000,
+    body: formData,
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to upload study material');
+  }
+  return await res.json();
+}
+
+export async function createPastedStudyNote(title, content) {
+  const res = await authFetch(`${API_BASE_URL}/api/study/sources/note`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title, content }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to save pasted study note');
+  }
+  return await res.json();
+}
+
+export async function deleteStudySource(sourceId) {
+  const res = await authFetch(`${API_BASE_URL}/api/study/sources/${encodeURIComponent(sourceId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to delete study material');
+  }
+  return await res.json();
+}
+
+export async function getStudySessionSources(sessionId = 'default') {
+  const params = new URLSearchParams({ session_id: sessionId });
+  const res = await authFetch(`${API_BASE_URL}/api/study/session/sources?${params.toString()}`);
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to load study session sources');
+  }
+  return await res.json();
+}
+
+export async function attachStudySessionSource(sourceKind, refId, sessionId = 'default') {
+  const res = await authFetch(`${API_BASE_URL}/api/study/session/sources`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: sessionId,
+      source_kind: sourceKind,
+      ref_id: refId,
+    }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to attach learning source');
+  }
+  return await res.json();
+}
+
+export async function replaceStudySessionSource(oldKind, oldRefId, newKind, newRefId, sessionId = 'default') {
+  const res = await authFetch(`${API_BASE_URL}/api/study/session/sources/replace`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      session_id: sessionId,
+      old_kind: oldKind,
+      old_ref_id: oldRefId,
+      new_kind: newKind,
+      new_ref_id: newRefId,
+    }),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to replace learning source');
+  }
+  return await res.json();
+}
+
+export async function detachStudySessionSource(sourceKind, refId, sessionId = 'default') {
+  const params = new URLSearchParams({ session_id: sessionId });
+  const res = await authFetch(
+    `${API_BASE_URL}/api/study/session/sources/${encodeURIComponent(sourceKind)}/${encodeURIComponent(refId)}?${params.toString()}`,
+    { method: 'DELETE' }
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, 'Failed to detach learning source');
+  }
+  return await res.json();
+}

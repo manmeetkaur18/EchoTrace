@@ -16,6 +16,7 @@ from app.api.media import router as media_router
 from app.routers.auth import router as auth_router
 from app.routers.public import router as public_router
 from app.routers.rag import router as rag_router
+from app.routers.study import router as study_router
 from app.services.audio_service import get_max_video_duration_seconds, resolve_ffmpeg_executable
 from app.services.media_service import get_max_upload_size_mb
 from app.services.registry_service import is_production_env
@@ -139,6 +140,7 @@ app.include_router(auth_router)
 app.include_router(public_router)
 app.include_router(media_router)
 app.include_router(rag_router)
+app.include_router(study_router)
 
 
 @app.get("/")

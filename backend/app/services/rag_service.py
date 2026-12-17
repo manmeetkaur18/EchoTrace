@@ -2,7 +2,7 @@ import json
 import logging
 import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.retrieval_service import (
     expand_with_adjacent_chunks,
@@ -370,6 +370,275 @@ def _apply_response_constraints(answer: str, style_info: Dict[str, Any]) -> str:
                 return " ".join(sentences[:exact_s]).strip()
 
     return answer
+
+
+_DEFINITION_ONLY_RE = re.compile(
+    r"\b(?:only\s+(?:the\s+)?definition|definition\s+only|just\s+(?:give\s+(?:me\s+)?)?(?:the\s+)?definition|give\s+only\s+(?:the\s+)?definition|define\s+.+\s+only)\b",
+    re.IGNORECASE,
+)
+_EXAM_RE = re.compile(
+    r"\b(?:for\s+(?:an?\s+)?exams?|exam[- ]oriented|exam\s+(?:answer|notes|format|prep|preparation)|create\s+exam\s+notes|(?:\d+|five|ten|two|three)\s+marks?(?:\s+question)?)\b",
+    re.IGNORECASE,
+)
+_DIAGRAM_EXPLICIT_RE = re.compile(
+    r"\b(?:diagram|flowchart|flow\s+chart|block\s+diagram|circuit\s+diagram|architecture\s+diagram|system\s+diagram|schematic|visual|draw\s+(?:a|an|the)?|sketch|illustrate)\b",
+    re.IGNORECASE,
+)
+_MERMAID_PREFERRED_RE = re.compile(
+    r"\b(?:flowchart|flow\s+chart|block\s+diagram|architecture\s+diagram|system\s+diagram|sequence\s+diagram|state\s+diagram|pipeline|plc|binary\s+search|algorithm|control\s+loop|scada|microcontroller)\b",
+    re.IGNORECASE,
+)
+_REFERENCES_EXPLICIT_RE = re.compile(
+    r"\b(?:references?|citations?|bibliography|research\s+papers?|journal\s+papers?|academic\s+papers?|textbooks?|books?\s+(?:on|for|about)|official\s+documentation|further\s+reading|credible\s+sources?|study\s+sources?)\b",
+    re.IGNORECASE,
+)
+_NOTES_ONLY_RE = re.compile(
+    r"\b(?:using\s+only\s+(?:my\s+|the\s+)?(?:uploaded\s+)?(?:notes?|pdf|document|materials?|transcripts?)|only\s+(?:from\s+)?(?:my\s+|the\s+)?(?:uploaded\s+)?(?:notes?|pdf|document|materials?)|based\s+only\s+on\s+(?:my\s+|the\s+)?(?:notes?|pdf|document|uploaded)|strictly\s+from\s+(?:my\s+|the\s+)?(?:notes?|pdf|uploaded))\b",
+    re.IGNORECASE,
+)
+_SUMMARY_STUDY_RE = re.compile(
+    r"\b(?:summarize|summary|overview|tl;dr|key\s+points|main\s+ideas)\b.*\b(?:pdf|notes?|document|file|material|uploaded|attached|lecture|video|recording|talk)\b|\b(?:summarize\s+(?:this|the|my))\b",
+    re.IGNORECASE,
+)
+_VIDEO_CONTEXT_RE = re.compile(
+    r"\b(?:this\s+(?:lecture|video|recording|talk|episode)|from\s+(?:the\s+|this\s+)?(?:lecture|video|recording|talk)|instructor|speaker\s+explain|at\s+(?:timestamp|minute|\d+:\d+))\b",
+    re.IGNORECASE,
+)
+_TIMESTAMP_HMS_RE = re.compile(r"\b(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\b")
+_TIMESTAMP_MIN_SEC_RE = re.compile(
+    r"\b(\d{1,3})\s*(?:minutes?|mins?|m)\s*(?:(\d{1,2})\s*(?:seconds?|secs?|s))?\b|\b(\d{1,5})\s*(?:seconds?|secs?)\b",
+    re.IGNORECASE,
+)
+_PRACTICE_QUESTIONS_RE = re.compile(
+    rf"\b(?:({_COUNT_TOKEN})\s+)?(?:practice\s+(?:questions?|problems?)|sample\s+questions?|exercise\s+problems?|quiz\s+questions?|mcqs?|numerical\s+problems?)\b",
+    re.IGNORECASE,
+)
+_PROOF_OR_DERIVATION_RE = re.compile(
+    r"\b(?:prove|proof|derive|derivation|state\s+and\s+prove|theorem)\b",
+    re.IGNORECASE,
+)
+_COMPARE_RE = re.compile(
+    r"\b(?:compare|comparison|difference\s+between|distinguish\s+between|contrast|\bvs\.?\b)\b",
+    re.IGNORECASE,
+)
+
+_SUBJECT_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "mathematics": (
+        "theorem", "pythagoras", "proof", "prove", "calculus", "derivative", "integral",
+        "matrix", "matrices", "determinant", "eigenvalue", "probability", "permutation",
+        "combination", "geometry", "trigonometry", "algebra", "polynomial", "equation",
+        "inequality", "logarithm", "vector", "statistics", "variance", "bayes",
+    ),
+    "biology": (
+        "photosynthesis", "chloroplast", "chlorophyll", "calvin cycle", "thylakoid",
+        "dna", "rna", "replication", "transcription", "translation", "cell", "organelle",
+        "mitochondria", "nucleus", "ribosome", "mitosis", "meiosis", "heart", "cardiac",
+        "digestive", "digestion", "enzyme", "genetics", "evolution", "osmosis", "neuron",
+        "respiration", "anatomy", "kidney", "lungs", "blood", "ecosystem", "bacteria",
+    ),
+    "computer_science": (
+        "algorithm", "binary search", "sorting", "quicksort", "mergesort", "data structure",
+        "linked list", "binary tree", "bst", "graph", "bfs", "dfs", "dynamic programming",
+        "recursion", "big o", "time complexity", "space complexity", "compiler", "operating system",
+        "deadlock", "mutex", "database", "sql", "normalization", "tcp", "http", "api",
+        "hashing", "hash table", "neural network", "machine learning", "python", "java", "c++",
+    ),
+    "engineering": (
+        "plc", "programmable logic controller", "ladder logic", "scada", "pid controller",
+        "control system", "industrial automation", "actuator", "sensor", "relay", "solenoid",
+        "circuit", "ohm", "kirchhoff", "resistor", "capacitor", "inductor", "transistor",
+        "mosfet", "diode", "rectifier", "op-amp", "transformer", "induction motor",
+        "thermodynamics", "heat engine", "carnot", "fluid mechanics", "bernoulli",
+        "bending moment", "shear force", "beam", "truss", "stress", "strain", "cad",
+        "microcontroller", "embedded", "signal processing", "fourier", "laplace",
+    ),
+    "physics_chemistry": (
+        "newton", "second law", "inertia", "momentum", "kinematics", "velocity",
+        "acceleration", "gravitation", "optics", "refraction", "quantum", "relativity",
+        "electric field", "magnetic field", "electrolysis", "stoichiometry", "molarity",
+        "periodic table", "covalent", "ionic", "redox", "acid", "base", "ph", "enthalpy",
+    ),
+}
+
+
+def detect_study_subject(query: str, explicit_subject: Optional[str] = None) -> str:
+    """Detects academic subject cleanly unless student selected a specific manual subject."""
+    clean_explicit = (explicit_subject or "auto").strip().lower()
+    if clean_explicit and clean_explicit != "auto":
+        return clean_explicit
+
+    low = (query or "").lower()
+    scores: Dict[str, int] = {}
+    for subj, keywords in _SUBJECT_KEYWORDS.items():
+        score = 0
+        for kw in keywords:
+            if " " in kw:
+                if kw in low:
+                    score += 2
+            elif re.search(rf"\b{re.escape(kw)}\b", low):
+                score += 1
+        if score > 0:
+            scores[subj] = score
+
+    if not scores:
+        return "general"
+    return max(scores.items(), key=lambda item: item[1])[0]
+
+
+def classify_study_instructions(query: str, explicit_subject: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Parses natural-language student constraints for Study Mode:
+    - exact sentence/item counts, concise/brief vs detailed vs exam vs definition-only
+    - subject detection
+    - diagram requirement and preferred renderer (mermaid vs SVG)
+    - external academic reference request detection
+    - uploaded notes-only / summary intent
+    """
+    base = classify_query_intent_and_style(query)
+    clean = (query or "").strip()
+
+    definition_only = bool(_DEFINITION_ONLY_RE.search(clean))
+    exam_mode = bool(_EXAM_RE.search(clean))
+    wants_diagram_explicit = bool(_DIAGRAM_EXPLICIT_RE.search(clean))
+    prefers_mermaid = bool(_MERMAID_PREFERRED_RE.search(clean))
+    wants_references = bool(_REFERENCES_EXPLICIT_RE.search(clean))
+    notes_only = bool(_NOTES_ONLY_RE.search(clean))
+    wants_summary = bool(_SUMMARY_STUDY_RE.search(clean))
+    wants_video_overview = bool(_VIDEO_CONTEXT_RE.search(clean))
+    wants_proof = bool(_PROOF_OR_DERIVATION_RE.search(clean))
+    wants_comparison = bool(_COMPARE_RE.search(clean))
+
+    requested_timestamps: List[float] = []
+    for m_ts in _TIMESTAMP_HMS_RE.finditer(clean):
+        hrs = int(m_ts.group(1)) if m_ts.group(1) else 0
+        mins = int(m_ts.group(2))
+        secs = int(m_ts.group(3))
+        if mins < 60 and secs < 60:
+            requested_timestamps.append(float(hrs * 3600 + mins * 60 + secs))
+    for m_ms in _TIMESTAMP_MIN_SEC_RE.finditer(clean):
+        if m_ms.group(1) is not None:
+            mins_v = int(m_ms.group(1))
+            secs_v = int(m_ms.group(2)) if m_ms.group(2) else 0
+            requested_timestamps.append(float(mins_v * 60 + secs_v))
+        elif m_ms.group(3) is not None:
+            requested_timestamps.append(float(int(m_ms.group(3))))
+
+    practice_match = _PRACTICE_QUESTIONS_RE.search(clean)
+    wants_practice_questions = bool(practice_match)
+    wants_mcqs = bool(re.search(r"\bmcqs?|multiple[- ]choice\b", clean, re.IGNORECASE))
+    exact_questions = _parse_count_token(practice_match.group(1)) if practice_match else None
+
+    subject = detect_study_subject(clean, explicit_subject=explicit_subject)
+
+    exact_s = base.get("exact_sentences")
+    length_mode = base.get("length_mode", "normal")
+    format_mode = base.get("format_mode", "prose")
+
+    # Prioritize explicit constraints cleanly without ignoring explicit sentence counts
+    if exact_s is not None:
+        length_mode = "one_line" if exact_s == 1 else ("brief" if exact_s <= 3 else "normal")
+        format_mode = "prose"
+    elif definition_only:
+        length_mode = "definition_only"
+        format_mode = "definition_only"
+    elif wants_practice_questions:
+        format_mode = "practice_questions"
+        if length_mode == "normal":
+            length_mode = "normal"
+    elif exam_mode:
+        length_mode = "exam"
+        format_mode = "exam"
+    elif wants_proof and length_mode != "brief":
+        length_mode = "detailed"
+        if format_mode == "prose":
+            format_mode = "steps"
+    elif wants_comparison and format_mode == "prose":
+        format_mode = "comparison"
+
+    # Decide diagram preference cleanly: respect brief / 1-2 sentence constraints
+    is_strictly_short = (
+        definition_only
+        or (exact_s is not None and exact_s <= 3)
+        or (length_mode in ("one_line", "brief") and not wants_diagram_explicit)
+    )
+    should_include_diagram = False
+    diagram_preference = "none"
+
+    if wants_diagram_explicit:
+        should_include_diagram = True
+        diagram_preference = "mermaid" if prefers_mermaid or subject in ("computer_science", "engineering") else "svg"
+    elif not is_strictly_short and not wants_practice_questions and not wants_references:
+        if subject in ("mathematics",) and wants_proof:
+            should_include_diagram = True
+            diagram_preference = "svg"
+        elif subject in ("biology",) and (length_mode in ("detailed", "exam") or wants_summary):
+            should_include_diagram = True
+            diagram_preference = "svg"
+        elif subject in ("computer_science", "engineering") and length_mode in ("detailed", "exam"):
+            should_include_diagram = True
+            diagram_preference = "mermaid"
+
+    return {
+        **base,
+        "subject": subject,
+        "length_mode": length_mode,
+        "format_mode": format_mode,
+        "definition_only": definition_only,
+        "exam_mode": exam_mode,
+        "wants_diagram": should_include_diagram,
+        "wants_diagram_explicit": wants_diagram_explicit,
+        "diagram_preference": diagram_preference,
+        "wants_references": wants_references,
+        "notes_only": notes_only,
+        "wants_summary": wants_summary,
+        "wants_video_overview": wants_video_overview,
+        "requested_timestamps": requested_timestamps,
+        "wants_proof": wants_proof,
+        "wants_comparison": wants_comparison,
+        "wants_practice_questions": wants_practice_questions,
+        "wants_mcqs": wants_mcqs,
+        "exact_questions": exact_questions,
+    }
+
+
+def _split_sentences_math_safe(text: str) -> List[str]:
+    """Splits prose sentences while protecting inline/display LaTeX and decimals."""
+    protected: List[str] = []
+
+    def _stash(match: re.Match) -> str:
+        idx = len(protected)
+        protected.append(match.group(0))
+        return f"__STASH_{idx}__"
+
+    working = re.sub(r"\$\$[\s\S]*?\$\$|\$[^$\n]+?\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]", _stash, text.strip())
+    working = re.sub(r"\b\d+\.\d+\b", _stash, working)
+    sentences = _split_sentences_safely(working)
+
+    restored: List[str] = []
+    for sent in sentences:
+        item = sent
+        for idx, orig in enumerate(protected):
+            item = item.replace(f"__STASH_{idx}__", orig)
+        restored.append(item)
+    return restored
+
+
+def apply_study_response_constraints(answer: str, constraints: Dict[str, Any]) -> str:
+    """Applies hard post-generation length enforcement cleanly for Study Mode answers."""
+    if not answer:
+        return answer
+
+    exact_s = constraints.get("exact_sentences")
+    if exact_s is not None and constraints.get("format_mode") not in ("bullets", "steps"):
+        # Strip accidental leading bullet/header noise when explicit sentence count was requested
+        clean_prose = re.sub(r"^\s*#{1,6}\s+.*\n+", "", answer.strip())
+        clean_prose = re.sub(r"^\s*[-*+]\s+", "", clean_prose, flags=re.M)
+        sentences = _split_sentences_math_safe(clean_prose)
+        if len(sentences) > exact_s:
+            return " ".join(sentences[:exact_s]).strip()
+        return clean_prose.strip()
+
+    return _apply_response_constraints(answer, constraints)
 
 
 def analyze_query_intent(query: str) -> Dict[str, Any]:

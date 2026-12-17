@@ -6,6 +6,7 @@ import {
   Search,
   Settings,
   Sparkles,
+  GraduationCap,
   Upload,
   LogIn,
   UserPlus,
@@ -89,6 +90,16 @@ export default function AppSidebar({
                 <span>Features</span>
               </NavLink>
 
+              <NavLink
+                to="/study"
+                className={({ isActive }) => `sidebar-nav-item${isActive ? ' active' : ''}`}
+                onClick={closeMobile}
+                title="AI-powered academic tutor with math, biology, CS, engineering, and diagrams"
+              >
+                <GraduationCap size={15} className="nav-icon" />
+                <span>Study Mode</span>
+              </NavLink>
+
               <button
                 type="button"
                 className="sidebar-nav-item"
@@ -157,6 +168,16 @@ export default function AppSidebar({
               >
                 <Search size={15} className="nav-icon" />
                 <span>Search &amp; Q&amp;A</span>
+              </NavLink>
+
+              <NavLink
+                to="/study"
+                className={({ isActive }) => `sidebar-nav-item${isActive ? ' active' : ''}`}
+                onClick={closeMobile}
+                title="Academic tutor for math, biology, CS, engineering, diagrams & references"
+              >
+                <GraduationCap size={15} className="nav-icon" />
+                <span>Study Mode</span>
               </NavLink>
 
               <NavLink

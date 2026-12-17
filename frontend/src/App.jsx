@@ -10,6 +10,7 @@ import ResetPasswordPage from './pages/ResetPasswordPage';
 import RecordingsPage from './pages/RecordingsPage';
 import RecordingWorkspacePage from './pages/RecordingWorkspacePage';
 import SearchPage from './pages/SearchPage';
+import StudyModePage from './pages/StudyModePage';
 import SettingsPage from './pages/SettingsPage';
 
 const DiagnosticsPage = import.meta.env.DEV
@@ -244,6 +245,7 @@ function AppContent() {
     if (path === '/recordings') return 'My Recordings';
     if (path.startsWith('/recordings/')) return 'Recording Workspace';
     if (path === '/search') return 'Search & Q&A';
+    if (path === '/study') return 'Study Mode';
     if (path === '/settings') return 'Settings';
     if (path === '/diagnostics') return 'System Diagnostics';
     return 'EchoTrace';
@@ -425,6 +427,10 @@ function AppContent() {
           <Route
             path="/search"
             element={renderPrivateElement(<SearchPage recordings={recordings} />)}
+          />
+          <Route
+            path="/study"
+            element={renderPrivateElement(<StudyModePage recordings={recordings} />)}
           />
           <Route
             path="/settings"

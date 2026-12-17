@@ -104,12 +104,33 @@ def process_single_job(job: Dict[str, Any]) -> None:
             raise ValueError(f"Unknown job_type '{job_type}'.")
     except Exception as exc:
         from app.services.url_ingestion_service import extract_youtube_video_id
-        from app.services.url_providers import ServerBlockedError, fetch_official_youtube_metadata
+        from app.services.url_providers import (
+            AccessRestrictedError,
+            ServerBlockedError,
+            extract_ted_talk_slug,
+            fetch_official_youtube_metadata,
+            fetch_ted_oembed_metadata,
+        )
 
-        if job_type == "url_ingest" and isinstance(exc, ServerBlockedError):
+        if job_type == "url_ingest":
             raw_url = str(payload.get("url") or "")
-            if handle_blocked_youtube_ingestion(recording_id, raw_url):
+            if isinstance(exc, ServerBlockedError) and handle_blocked_youtube_ingestion(recording_id, raw_url):
                 complete_job(job_id)
+                return
+            if extract_ted_talk_slug(raw_url) and isinstance(exc, (ServerBlockedError, AccessRestrictedError)):
+                ted_meta = fetch_ted_oembed_metadata(raw_url)
+                upsert_recording_meta(
+                    recording_id=recording_id,
+                    original_filename=ted_meta.title if ted_meta and ted_meta.title else None,
+                    thumbnail_url=ted_meta.thumbnail_url if ted_meta else None,
+                    media_type="ted",
+                    platform="ted",
+                    source_url=raw_url,
+                    status="waiting_for_transcript",
+                    processing_stage="requires_user_transcript",
+                    error_message=sanitize_error_message(exc),
+                )
+                complete_job(job_id, stage_detail="Requires user-provided transcript")
                 return
 
         retryable = bool(isinstance(exc, URLSourceError) and getattr(exc, "retryable", False))

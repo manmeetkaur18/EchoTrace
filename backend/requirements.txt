@@ -13,6 +13,7 @@ imageio-ffmpeg>=0.5.1
 # --- Data Validation & Configuration ---
 pydantic>=2.8.0
 python-dotenv>=1.0.1
+pypdf>=5.0.0
 
 # --- AI & Model Providers ---
 google-genai>=0.1.1

@@ -20,6 +20,8 @@ STAGE_PROGRESS_MAP = {
     "fetching_video": 16,
     "fetching_transcript": 18,
     "metadata_retrieved": 22,
+    "video_playable": 30,
+    "requires_user_transcript": 30,
     "processing_transcript": 55,
     "transcript_available": 55,
     "waiting_for_transcript": 30,

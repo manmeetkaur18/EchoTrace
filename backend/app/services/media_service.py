@@ -151,7 +151,11 @@ def sanitize_error_message(error: Union[Exception, str, None]) -> Optional[str]:
 
     # 2. TED Talk platform restriction
     if "ted" in raw_lower and ("restricted" in raw_lower or "licensing" in raw_lower or "terms" in raw_lower):
-        return "TED Talk ingestion is restricted by licensing terms. Please upload an authorized audio/video file directly."
+        return (
+            "TED Talk ingestion is restricted by licensing or host access terms. Playback uses the official TED "
+            "embedded player where permitted — import an authorized transcript (.srt, .vtt, or pasted text) "
+            "or upload an authorized audio/video file directly."
+        )
 
     # 3. SSRF / Private network blocking
     if "restricted" in raw_lower and ("ip address" in raw_lower or "private" in raw_lower or "internal" in raw_lower or "ssrf" in raw_lower):

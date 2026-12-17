@@ -157,6 +157,9 @@ class UrlPreviewResponse(BaseModel):
     duration_seconds: Optional[float] = None
     media_type: str = "video"
     is_live: bool = False
+    embed_url: Optional[str] = None
+    playable: bool = False
+    state_label: Optional[str] = None
     reason: Optional[str] = None
 
 
@@ -167,6 +170,8 @@ _STAGE_PROGRESS_PERCENT = {
     "url_validated": 12,
     "validating_url": 12,
     "metadata_retrieved": 22,
+    "video_playable": 30,
+    "requires_user_transcript": 30,
     "fetching_metadata": 22,
     "fetching_video": 22,
     "fetching_transcript": 18,
@@ -243,6 +248,8 @@ def _is_recording_retryable(meta: Dict[str, Any]) -> bool:
         "not a supported",
         "exceeds the maximum allowed limit",
         "youtube downloading is restricted",
+        "licensing terms",
+        "licensing or host",
         "credits or plan limits are exhausted",
         "monthly free quota",
         "credit budget",
@@ -662,10 +669,31 @@ def run_url_ingestion_background(
         logger.error("URL ingestion failed for recording '%s': %s", recording_id, exc, exc_info=True)
         if raise_on_error:
             raise
-        from app.services.url_providers import ServerBlockedError, fetch_official_youtube_metadata
+        from app.services.url_providers import (
+            AccessRestrictedError,
+            ServerBlockedError,
+            extract_ted_talk_slug,
+            fetch_official_youtube_metadata,
+            fetch_ted_oembed_metadata,
+        )
         from app.services.url_ingestion_service import extract_youtube_video_id
 
         if isinstance(exc, ServerBlockedError) and handle_blocked_youtube_ingestion(recording_id, url):
+            return
+
+        if extract_ted_talk_slug(url) and isinstance(exc, (ServerBlockedError, AccessRestrictedError)):
+            ted_meta = fetch_ted_oembed_metadata(url)
+            upsert_recording_meta(
+                recording_id=recording_id,
+                original_filename=ted_meta.title if ted_meta and ted_meta.title else None,
+                thumbnail_url=ted_meta.thumbnail_url if ted_meta else None,
+                media_type="ted",
+                platform="ted",
+                source_url=url,
+                status="waiting_for_transcript",
+                processing_stage="requires_user_transcript",
+                error_message=sanitize_error_message(exc),
+            )
             return
 
         safe_msg = sanitize_error_message(exc)
@@ -1161,7 +1189,7 @@ async def ingest_url_endpoint(
                 media_type="youtube",
                 file_size=0,
                 status="waiting_for_transcript",
-                processing_stage="waiting_for_transcript",
+                processing_stage="requires_user_transcript",
                 duration_seconds=official.duration_seconds if official else None,
                 chunk_count=0,
                 source_url=safe_url,
@@ -1175,17 +1203,62 @@ async def ingest_url_endpoint(
                 "job_id": rec_id,
                 "recording_id": rec_id,
                 "media_type": "youtube",
-                "message": "YouTube workspace created with embedded player; waiting for transcript.",
+                "message": "YouTube workspace created with embedded player; requires user-provided transcript.",
                 "status": "waiting_for_transcript",
-                "processing_stage": "waiting_for_transcript",
-                "stage_detail": "Waiting for transcript import or video upload...",
+                "processing_stage": "requires_user_transcript",
+                "stage_detail": "Video playable — requires user-provided transcript or authorized captions.",
                 "progress_percent": 30,
                 "deduplicated": False,
             }
 
+    from app.services.url_providers import extract_ted_talk_slug, fetch_ted_oembed_metadata
+
+    ted_slug = extract_ted_talk_slug(safe_url)
+    if ted_slug and payload.embed_only:
+        ted_meta = await run_in_threadpool(fetch_ted_oembed_metadata, safe_url)
+        if ted_meta and ted_meta.availability == AVAILABILITY_ACCESS_RESTRICTED and not ted_meta.playable:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ted_meta.reason or "This TED talk is unavailable.",
+            )
+        resolved_ted_title = (ted_meta.title if ted_meta and ted_meta.title else None) or safe_url
+        waiting_ted_msg = (
+            "TED Talk automated download is restricted by licensing or host access terms. Playback uses the official "
+            "TED embedded player where permitted — import an authorized transcript (.srt, .vtt, or pasted text) "
+            "or upload authorized media/notes directly."
+        )
+        upsert_recording_meta(
+            recording_id=rec_id,
+            original_filename=resolved_ted_title,
+            saved_filename=f"{rec_id}.ted",
+            media_type="ted",
+            file_size=0,
+            status="waiting_for_transcript",
+            processing_stage="requires_user_transcript",
+            duration_seconds=None,
+            chunk_count=0,
+            source_url=safe_url,
+            thumbnail_url=ted_meta.thumbnail_url if ted_meta else None,
+            platform="ted",
+            owner_user_id=current_user["id"],
+            error_message=waiting_ted_msg,
+        )
+        return {
+            "success": True,
+            "job_id": rec_id,
+            "recording_id": rec_id,
+            "media_type": "ted",
+            "message": "TED Talk workspace created with embedded player; requires user-provided transcript.",
+            "status": "waiting_for_transcript",
+            "processing_stage": "requires_user_transcript",
+            "stage_detail": "Video playable — requires user-provided transcript or authorized study material.",
+            "progress_percent": 30,
+            "deduplicated": False,
+        }
+
     initial_media_type = "video" if safe_url.lower().endswith((".mp4", ".webm")) else "audio"
     initial_saved_fn = f"{rec_id}.mp4" if initial_media_type == "video" else f"{rec_id}.media"
-    initial_platform = "youtube" if vid else None
+    initial_platform = "youtube" if vid else ("ted" if ted_slug else None)
 
     upsert_recording_meta(
         recording_id=rec_id,
@@ -1267,7 +1340,9 @@ async def import_transcript_endpoint(
     from app.services.url_providers import (
         AVAILABILITY_ACCESS_RESTRICTED,
         URLSourceError,
+        extract_ted_talk_slug,
         fetch_official_youtube_metadata,
+        fetch_ted_oembed_metadata,
     )
 
     existing_meta: Optional[Dict[str, Any]] = None
@@ -1330,6 +1405,12 @@ async def import_transcript_endpoint(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=sanitize_error_message(src_err) or str(src_err),
                 )
+        elif extract_ted_talk_slug(safe_url):
+            resolved_platform = "ted"
+            ted_meta = await run_in_threadpool(fetch_ted_oembed_metadata, safe_url)
+            if ted_meta is not None:
+                official_title = ted_meta.title or official_title
+                official_thumb = ted_meta.thumbnail_url or official_thumb
 
     if target_rec_id is None and safe_url:
         failed_existing = find_recording_by_source_url(

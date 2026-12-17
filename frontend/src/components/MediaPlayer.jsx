@@ -68,6 +68,21 @@ function extractYouTubeVideoId(urlStr) {
   return null;
 }
 
+function extractTedEmbedUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== 'string') return null;
+  try {
+    const parsed = new URL(urlStr.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host !== 'ted.com' && !host.endsWith('.ted.com')) return null;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const talksIdx = parts.findIndex((p) => p.toLowerCase() === 'talks');
+    if (talksIdx !== -1 && parts[talksIdx + 1]) {
+      return `https://embed.ted.com/talks/${parts.slice(talksIdx + 1).join('/')}`;
+    }
+  } catch (_) {}
+  return null;
+}
+
 const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, targetSeekTime }, ref) {
   const mediaRef = useRef(null);
   const iframeRef = useRef(null);
@@ -81,6 +96,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
 
   const isTranscript = recording?.media_type === 'transcript';
   const ytVideoId = extractYouTubeVideoId(recording?.source_url);
+  const tedEmbedUrl = extractTedEmbedUrl(recording?.source_url);
   const isEmbeddedYouTube = Boolean(
     ytVideoId &&
     (isTranscript ||
@@ -88,9 +104,17 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
       recording?.media_type === 'youtube' ||
       (recording?.status === 'failed' && recording?.platform === 'youtube'))
   );
+  const isEmbeddedTed = Boolean(
+    tedEmbedUrl &&
+    (isTranscript ||
+      recording?.status === 'waiting_for_transcript' ||
+      recording?.media_type === 'ted' ||
+      (recording?.status === 'failed' && recording?.platform === 'ted'))
+  );
+  const isEmbeddedMedia = isEmbeddedYouTube || isEmbeddedTed;
   const isVideo = recording?.media_type === 'video';
   const streamUrl =
-    recording && !isTranscript && !isEmbeddedYouTube
+    recording && !isTranscript && !isEmbeddedMedia
       ? getMediaStreamUrl(recording.recording_id, recording.stream_token)
       : null;
 
@@ -111,7 +135,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
 
   const applyAbsoluteSeek = useCallback(
     (seconds, { autoPlay = false } = {}) => {
-      if (isTranscript || isEmbeddedYouTube) {
+      if (isTranscript || isEmbeddedMedia) {
         const safeSec = Math.max(0, Number(seconds) || 0);
         setCurrentTime(safeSec);
         onTimeUpdate?.(safeSec);
@@ -143,7 +167,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
         el.play().catch(() => {});
       }
     },
-    [getKnownDuration, isEmbeddedYouTube, isTranscript, onTimeUpdate, ytVideoId]
+    [getKnownDuration, isEmbeddedMedia, isTranscript, onTimeUpdate, ytVideoId]
   );
 
   useImperativeHandle(
@@ -281,7 +305,7 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
   const knownDuration = getKnownDuration() || 0;
   const progress = knownDuration > 0 ? Math.min(100, (currentTime / knownDuration) * 100) : 0;
 
-  if (isTranscript || isEmbeddedYouTube) {
+  if (isTranscript || isEmbeddedMedia) {
     return (
       <div className="media-player">
         {ytVideoId ? (
@@ -291,6 +315,17 @@ const MediaPlayer = forwardRef(function MediaPlayer({ recording, onTimeUpdate, t
               title={recording.original_filename || 'YouTube Video'}
               src={`https://www.youtube-nocookie.com/embed/${ytVideoId}?enablejsapi=1&rel=0`}
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+              allowFullScreen
+              style={{ width: '100%', height: '100%', border: 0 }}
+            />
+          </div>
+        ) : tedEmbedUrl ? (
+          <div className="player-video-wrap" style={{ background: '#000' }}>
+            <iframe
+              ref={iframeRef}
+              title={recording.original_filename || 'TED Talk Video'}
+              src={tedEmbedUrl}
+              allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
               allowFullScreen
               style={{ width: '100%', height: '100%', border: 0 }}
             />
