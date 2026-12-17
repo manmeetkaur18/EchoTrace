@@ -576,7 +576,7 @@ class TestStudyModeUnitAndRouter(unittest.TestCase):
             body = {"error": {"message": msg, "type": "requests", "code": err_code}}
             return real_httpx.Response(code, headers=hdrs, json=body, request=req), body
 
-        # 2. Temporary TPM 429 vs Daily RPD exhaustion vs Billing vs Auth vs Outage classification
+        # 2. Temporary TPM 429 vs Daily TPD/RPD exhaustion vs Genuine Billing vs Auth vs Malformed classification
         r_tpm, b_tpm = _make_resp(
             429,
             {"retry-after": "2", "x-ratelimit-limit-tokens": "8000", "x-ratelimit-remaining-tokens": "0"},
@@ -585,7 +585,46 @@ class TestStudyModeUnitAndRouter(unittest.TestCase):
         d_tpm = _analyze_groq_error(RateLimitError("429 TPM", response=r_tpm, body=b_tpm))
         self.assertEqual(d_tpm["category"], "temporary_tpm_rate_limit")
         self.assertTrue(d_tpm["retryable"])
+        self.assertTrue(d_tpm["fallback_eligible"])
         self.assertEqual(d_tpm["retry_after_seconds"], 2.0)
+
+        # Live-captured Groq TPD 429 body with console.groq.com/settings/billing URL MUST NOT classify as billing!
+        r_tpd, b_tpd = _make_resp(
+            429,
+            {
+                "retry-after": "2802",
+                "x-ratelimit-limit-requests": "100",
+                "x-ratelimit-remaining-requests": "12",
+                "x-ratelimit-reset-requests": "21h7m12s",
+                "x-ratelimit-limit-tokens": "8000",
+                "x-ratelimit-remaining-tokens": "8000",
+            },
+            (
+                "Rate limit reached for model `openai/gpt-oss-20b` in organization `org_demo` service tier `on_demand` "
+                "on tokens per day (TPD): Limit 200000, Used 197880, Requested 8604. "
+                "Please try again in 46m41.087999999s. Need more tokens? Upgrade to Dev Tier today at "
+                "https://console.groq.com/settings/billing"
+            ),
+        )
+        d_tpd = _analyze_groq_error(RateLimitError("429 TPD", response=r_tpd, body=b_tpd))
+        self.assertEqual(d_tpd["category"], "daily_quota_exhausted")
+        self.assertEqual(d_tpd["limit_scope"], "tpd")
+        self.assertEqual(d_tpd["client_status"], 429)
+        self.assertFalse(d_tpd["retryable"])
+        self.assertTrue(d_tpd["fallback_eligible"])
+        self.assertIn("Your Groq daily token limit has been reached", d_tpd["user_message"])
+        self.assertNotEqual(d_tpd["category"], "billing_quota_exhausted")
+
+        # Even if explicit billing wording appears inside HTTP 429, never classify 429 as billing
+        r_429_promo, b_429_promo = _make_resp(
+            429,
+            {"retry-after": "3", "x-ratelimit-remaining-requests": "50"},
+            "Rate limit reached on requests per minute (RPM). Visit billing to upgrade.",
+        )
+        d_429_promo = _analyze_groq_error(RateLimitError("429 RPM", response=r_429_promo, body=b_429_promo))
+        self.assertEqual(d_429_promo["category"], "temporary_rpm_rate_limit")
+        self.assertTrue(d_429_promo["retryable"])
+        self.assertTrue(d_429_promo["fallback_eligible"])
 
         r_rpd, b_rpd = _make_resp(
             429,
@@ -598,19 +637,29 @@ class TestStudyModeUnitAndRouter(unittest.TestCase):
         )
         d_rpd = _analyze_groq_error(RateLimitError("429 RPD", response=r_rpd, body=b_rpd))
         self.assertEqual(d_rpd["category"], "daily_quota_exhausted")
+        self.assertEqual(d_rpd["limit_scope"], "rpd")
         self.assertFalse(d_rpd["retryable"])
+        self.assertTrue(d_rpd["fallback_eligible"])
         self.assertIn("20h0m0s", d_rpd["user_message"])
 
         r_auth, b_auth = _make_resp(401, {}, "Invalid API Key gsk_secret123456", err_code="invalid_api_key")
         d_auth = _analyze_groq_error(AuthenticationError("401", response=r_auth, body=b_auth))
         self.assertEqual(d_auth["category"], "invalid_api_key")
+        self.assertFalse(d_auth["fallback_eligible"])
         self.assertEqual(d_auth["client_status"], 503)  # must not send 401 to frontend auth interceptor
         self.assertNotIn("gsk_secret123456", d_auth["safe_message"])
+
+        r_bad, b_bad = _make_resp(400, {}, "Malformed parameter in messages array", err_code="invalid_request_error")
+        d_bad = _analyze_groq_error(APIStatusError("400", response=r_bad, body=b_bad))
+        self.assertEqual(d_bad["category"], "malformed_request")
+        self.assertFalse(d_bad["fallback_eligible"])
+        self.assertEqual(d_bad["client_status"], 400)
 
         r_bill, b_bill = _make_resp(402, {}, "Insufficient quota billing balance exceeded.", err_code="insufficient_quota")
         d_bill = _analyze_groq_error(APIStatusError("402", response=r_bill, body=b_bill))
         self.assertEqual(d_bill["category"], "billing_quota_exhausted")
         self.assertFalse(d_bill["retryable"])
+        self.assertTrue(d_bill["fallback_eligible"])
         self.assertEqual(d_bill["client_status"], 402)
 
         client = TestClient(app)
@@ -650,14 +699,16 @@ class TestStudyModeUnitAndRouter(unittest.TestCase):
             )
         self.assertEqual(res_ok.status_code, 200)
         self.assertIn("Backoff recovered", res_ok.json()["answer"])
+        self.assertEqual(res_ok.json()["ai_provider"], "groq")
         self.assertEqual(mock_groq.chat.completions.create.call_count, 2)
         self.assertGreaterEqual(mock_sleep.call_args[0][0], 2.0)
 
-        # 4. Daily quota exhaustion fails fast (single API attempt, returns HTTP 429 + clear message)
+        # 4. Daily quota exhaustion without Gemini fallback fails fast (single attempt, HTTP 429 + clear message)
         reset_study_rate_limit_guards()
         mock_daily = MagicMock()
         mock_daily.chat.completions.create.side_effect = RateLimitError("429 RPD", response=r_rpd, body=b_rpd)
-        with patch("app.services.study_service.get_groq_client", return_value=mock_daily), \
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_daily), \
              patch("app.services.study_service.time.sleep") as mock_sleep2:
             res_daily = client.post(
                 "/api/study/ask",
@@ -669,11 +720,45 @@ class TestStudyModeUnitAndRouter(unittest.TestCase):
         self.assertEqual(mock_daily.chat.completions.create.call_count, 1)
         mock_sleep2.assert_not_called()
 
-        # 5. Auth error returns HTTP 503 with key configuration message (does not return 401)
+        # 4b. TPD daily token exhaustion without Gemini returns HTTP 429 + accurate TPD message (NOT 402 billing)
+        reset_study_rate_limit_guards()
+        mock_tpd = MagicMock()
+        mock_tpd.chat.completions.create.side_effect = RateLimitError("429 TPD", response=r_tpd, body=b_tpd)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_tpd), \
+             patch("app.services.study_service.time.sleep") as mock_sleep3:
+            res_tpd = client.post(
+                "/api/study/ask",
+                json={"query": "State Faraday's law."},
+                headers=headers,
+            )
+        self.assertEqual(res_tpd.status_code, 429)
+        self.assertIn("Your Groq daily token limit has been reached", res_tpd.json()["detail"])
+        self.assertEqual(mock_tpd.chat.completions.create.call_count, 1)
+        mock_sleep3.assert_not_called()
+
+        # 4c. Genuine 402 billing error without Gemini returns HTTP 402
+        reset_study_rate_limit_guards()
+        mock_bill = MagicMock()
+        mock_bill.chat.completions.create.side_effect = APIStatusError("402", response=r_bill, body=b_bill)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_bill):
+            res_bill = client.post(
+                "/api/study/ask",
+                json={"query": "What is capacitance?"},
+                headers=headers,
+            )
+        self.assertEqual(res_bill.status_code, 402)
+        self.assertIn("billing or account quota", res_bill.json()["detail"])
+
+        # 5. Auth (401) & Malformed (400) errors NEVER fallback to Gemini even when GEMINI_API_KEY is configured
         reset_study_rate_limit_guards()
         mock_auth = MagicMock()
         mock_auth.chat.completions.create.side_effect = AuthenticationError("401", response=r_auth, body=b_auth)
-        with patch("app.services.study_service.get_groq_client", return_value=mock_auth):
+        mock_gem_should_not_run = MagicMock()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyFakeTestKeyOnlyForMockVerification"}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_auth), \
+             patch("app.services.study_service._get_gemini_study_client", return_value=mock_gem_should_not_run):
             res_auth = client.post(
                 "/api/study/ask",
                 json={"query": "Define momentum."},
@@ -681,6 +766,215 @@ class TestStudyModeUnitAndRouter(unittest.TestCase):
             )
         self.assertEqual(res_auth.status_code, 503)
         self.assertIn("GROQ_API_KEY", res_auth.json()["detail"])
+        mock_gem_should_not_run.models.generate_content.assert_not_called()
+
+        reset_study_rate_limit_guards()
+        mock_bad = MagicMock()
+        mock_bad.chat.completions.create.side_effect = APIStatusError("400", response=r_bad, body=b_bad)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyFakeTestKeyOnlyForMockVerification"}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_bad), \
+             patch("app.services.study_service._get_gemini_study_client", return_value=mock_gem_should_not_run):
+            res_bad = client.post(
+                "/api/study/ask",
+                json={"query": "Define torque."},
+                headers=headers,
+            )
+        self.assertEqual(res_bad.status_code, 400)
+        mock_gem_should_not_run.models.generate_content.assert_not_called()
+
+    def test_gemini_secondary_fallback_and_both_unavailable(self):
+        import httpx as real_httpx
+        from google.genai import errors as genai_errors
+        from groq import RateLimitError
+        from app.services.media_service import upsert_recording_meta
+        from app.services.study_service import (
+            GEMINI_STUDY_DEFAULT_MODEL,
+            reset_study_rate_limit_guards,
+        )
+
+        reset_study_rate_limit_guards()
+        client = TestClient(app)
+        sr = client.post(
+            "/api/auth/signup",
+            json={"name": "Gemini Fallback Student", "email": "gemini_fb_student@example.com", "password": "Fallback!2026Aa"},
+        )
+        self.assertEqual(sr.status_code, 201)
+        headers = {"Authorization": f"Bearer {sr.json()['access_token']}"}
+
+        req = real_httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        r_tpd = real_httpx.Response(
+            429,
+            headers={"retry-after": "1800"},
+            json={
+                "error": {
+                    "message": "Rate limit reached on tokens per day (TPD). Upgrade at https://console.groq.com/settings/billing",
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+            request=req,
+        )
+        b_tpd = r_tpd.json()
+
+        r_rpm = real_httpx.Response(
+            429,
+            headers={"retry-after": "1"},
+            json={"error": {"message": "Rate limit reached on requests per minute (RPM).", "type": "requests", "code": "rate_limit_exceeded"}},
+            request=req,
+        )
+        b_rpm = r_rpm.json()
+
+        # 1. Groq TPD exhausted -> Gemini fallback succeeds once cleanly (preserving transcript citations, math, diagram & logging)
+        rec_id = "rec-fb-yt-001"
+        upsert_recording_meta(
+            recording_id=rec_id,
+            original_filename="Fallback Physics Lecture",
+            saved_filename=f"{rec_id}.media",
+            media_type="video",
+            status="Completed",
+            processing_stage="completed",
+            source_url="https://youtu.be/fb001",
+            platform="youtube",
+            owner_user_id=sr.json()["user"]["id"],
+        )
+        fake_chunks = [
+            {
+                "chunk_id": f"{rec_id}_0",
+                "recording_id": rec_id,
+                "chunk_index": 0,
+                "start": 42.0,
+                "end": 58.0,
+                "text": "Ohm's law relates voltage V, current I, and resistance R as V = I * R in linear circuits.",
+            }
+        ]
+
+        mock_groq_tpd = MagicMock()
+        mock_groq_tpd.chat.completions.create.side_effect = RateLimitError("429 TPD", response=r_tpd, body=b_tpd)
+
+        gem_json = json.dumps({
+            "subject": "engineering",
+            "answer": "From the lecture, Ohm's law gives $V = I \\cdot R$ [Source 1].",
+            "used_source_indices": [1],
+            "abstain_sources": False,
+            "used_general_knowledge": False,
+            "diagram": {
+                "type": "mermaid",
+                "title": "Ohm's Law Relationship",
+                "code": 'flowchart LR\nA["Voltage V"] --> B["Resistance R"]\nB --> C["Current I = V / R"]',
+                "caption": "Linear circuit relation",
+            },
+        })
+        mock_gem_client = MagicMock()
+        mock_gem_client.models.generate_content.return_value = MagicMock(text=gem_json)
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyMockFallbackKey123"}), \
+             patch("app.services.study_service.get_recording_transcript_chunks", return_value=fake_chunks), \
+             patch("app.services.study_service.search_transcript_chunks", return_value=[]), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_groq_tpd), \
+             patch("app.services.study_service._get_gemini_study_client", return_value=mock_gem_client), \
+             self.assertLogs("app.services.study_service", level="INFO") as cm_logs:
+            res_fb = client.post(
+                "/api/study/ask",
+                json={
+                    "query": "Explain Ohm's law from the video with a flowchart.",
+                    "recording_ids": [rec_id],
+                },
+                headers=headers,
+            )
+
+        self.assertEqual(res_fb.status_code, 200)
+        body_fb = res_fb.json()
+        self.assertEqual(body_fb["ai_provider"], "gemini")
+        self.assertEqual(body_fb["ai_model"], GEMINI_STUDY_DEFAULT_MODEL)
+        self.assertEqual(body_fb["origin_breakdown"]["ai_provider"], "gemini")
+        self.assertIn("$V = I \\cdot R$", body_fb["answer"])
+        self.assertEqual(body_fb["diagram"]["type"], "mermaid")
+        self.assertEqual(len(body_fb["source_citations"]), 1)
+        self.assertEqual(body_fb["source_citations"][0]["start"], 42.0)
+        # Single attempt on Groq + single attempt on Gemini (zero loops / duplicates)
+        self.assertEqual(mock_groq_tpd.chat.completions.create.call_count, 1)
+        self.assertEqual(mock_gem_client.models.generate_content.call_count, 1)
+        joined_logs = "\n".join(cm_logs.output)
+        self.assertIn("to_provider=gemini", joined_logs)
+        self.assertNotIn("AIzaSyMockFallbackKey123", joined_logs)
+
+        # 1b. Subsequent request during active 25s Groq cooldown routes straight to Gemini without hitting Groq
+        mock_gem_client.models.generate_content.reset_mock()
+        mock_groq_tpd.chat.completions.create.reset_mock()
+        mock_gem_client.models.generate_content.return_value = MagicMock(
+            text=json.dumps({
+                "subject": "engineering",
+                "answer": "Voltage equals current times resistance.",
+                "used_source_indices": [1],
+                "abstain_sources": False,
+                "used_general_knowledge": False,
+                "diagram": {"type": "none"},
+            })
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyMockFallbackKey123"}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_groq_tpd), \
+             patch("app.services.study_service._get_gemini_study_client", return_value=mock_gem_client):
+            res_cd = client.post(
+                "/api/study/ask",
+                json={"query": "Explain briefly in 1 sentence."},
+                headers=headers,
+            )
+        self.assertEqual(res_cd.status_code, 200)
+        self.assertEqual(mock_groq_tpd.chat.completions.create.call_count, 0)
+        self.assertEqual(mock_gem_client.models.generate_content.call_count, 1)
+
+        # 2. Groq RPM exhausted after bounded retries -> Gemini fallback succeeds once
+        reset_study_rate_limit_guards()
+        mock_groq_rpm = MagicMock()
+        mock_groq_rpm.chat.completions.create.side_effect = RateLimitError("429 RPM", response=r_rpm, body=b_rpm)
+        mock_gem_rpm = MagicMock()
+        mock_gem_rpm.models.generate_content.return_value = MagicMock(
+            text=json.dumps({
+                "subject": "biology",
+                "answer": "Photosynthesis converts light energy into chemical energy.",
+                "used_source_indices": [],
+                "abstain_sources": False,
+                "used_general_knowledge": True,
+                "diagram": {"type": "none"},
+            })
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSyMockFallbackKey123"}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_groq_rpm), \
+             patch("app.services.study_service._get_gemini_study_client", return_value=mock_gem_rpm), \
+             patch("app.services.study_service.time.sleep"):
+            res_rpm_fb = client.post(
+                "/api/study/ask",
+                json={"query": "Explain photosynthesis briefly."},
+                headers=headers,
+            )
+        self.assertEqual(res_rpm_fb.status_code, 200)
+        self.assertEqual(res_rpm_fb.json()["ai_provider"], "gemini")
+        self.assertEqual(mock_groq_rpm.chat.completions.create.call_count, 3)  # 1 initial + 2 retries max
+        self.assertEqual(mock_gem_rpm.models.generate_content.call_count, 1)
+
+        # 3. Both providers unavailable -> clean combined error, zero key leakage, zero infinite loops
+        reset_study_rate_limit_guards()
+        mock_groq_both = MagicMock()
+        mock_groq_both.chat.completions.create.side_effect = RateLimitError("429 TPD", response=r_tpd, body=b_tpd)
+        mock_gem_down = MagicMock()
+        mock_gem_down.models.generate_content.side_effect = genai_errors.APIError(
+            429,
+            {"error": {"message": "RESOURCE_EXHAUSTED quota exceeded for key AIzaSySecretDoNotLeak999"}},
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaSySecretDoNotLeak999"}), \
+             patch("app.services.study_service.get_groq_client", return_value=mock_groq_both), \
+             patch("app.services.study_service._get_gemini_study_client", return_value=mock_gem_down):
+            res_both = client.post(
+                "/api/study/ask",
+                json={"query": "State Pythagoras theorem."},
+                headers=headers,
+            )
+        self.assertEqual(res_both.status_code, 429)
+        self.assertIn("daily token limit", res_both.json()["detail"])
+        self.assertIn("Secondary Gemini fallback", res_both.json()["detail"])
+        self.assertNotIn("AIzaSySecretDoNotLeak999", res_both.json()["detail"])
+        self.assertEqual(mock_groq_both.chat.completions.create.call_count, 1)
+        self.assertEqual(mock_gem_down.models.generate_content.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from dotenv import load_dotenv
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from groq import (
     APIConnectionError,
     APIStatusError,
@@ -49,9 +53,17 @@ from app.services.transcription_service import get_groq_client
 
 logger = logging.getLogger(__name__)
 
+BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
+ENV_PATH = BACKEND_DIR / ".env"
+if ENV_PATH.is_file():
+    load_dotenv(dotenv_path=ENV_PATH, override=False)
+
 STUDY_MAX_COMPLETION_TOKENS = 1650
 STUDY_BRIEF_COMPLETION_TOKENS = 700
 STUDY_NORMAL_COMPLETION_TOKENS = 1200
+GEMINI_STUDY_DEFAULT_MODEL = "gemini-3.1-flash-lite"
+GEMINI_STUDY_COMPLETION_TOKENS = 2048
+GEMINI_STUDY_TIMEOUT_MS = 25000
 STUDY_MAX_SOURCE_CHARS = 5200
 STUDY_MAX_CHUNKS_NORMAL = 6
 STUDY_MAX_CHUNKS_OVERVIEW = 7
@@ -59,11 +71,13 @@ STUDY_MAX_RETRIES = 2
 STUDY_RETRY_BASE_SECONDS = 2.0
 STUDY_RETRY_MAX_WAIT_SECONDS = 15.0
 _SAFE_SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_API_KEY_SCRUB_RE = re.compile(r"\b(gsk_|sk-|AIzaSy)[A-Za-z0-9_\-]{6,}\b")
 
 _IN_FLIGHT_LOCK = threading.Lock()
 _IN_FLIGHT_USERS: Dict[str, float] = {}
 _DAILY_COOLDOWN_UNTIL: float = 0.0
 _DAILY_COOLDOWN_MESSAGE: Optional[str] = None
+_DAILY_COOLDOWN_CATEGORY: str = "daily_quota_exhausted"
 
 
 class StudyAssistantError(RuntimeError):
@@ -75,28 +89,40 @@ class StudyAssistantError(RuntimeError):
         http_status: int = 502,
         category: str = "provider_error",
         retry_after_seconds: Optional[float] = None,
+        fallback_eligible: bool = False,
+        provider: str = "groq",
+        model: Optional[str] = None,
     ) -> None:
         super().__init__(user_message)
         self.user_message = user_message
         self.http_status = http_status
         self.category = category
         self.retry_after_seconds = retry_after_seconds
+        self.fallback_eligible = fallback_eligible
+        self.provider = provider
+        self.model = model
 
 
 def reset_study_rate_limit_guards() -> None:
     """Resets in-memory single-flight and daily cooldown guards cleanly for tests."""
-    global _DAILY_COOLDOWN_UNTIL, _DAILY_COOLDOWN_MESSAGE
+    global _DAILY_COOLDOWN_UNTIL, _DAILY_COOLDOWN_MESSAGE, _DAILY_COOLDOWN_CATEGORY
     with _IN_FLIGHT_LOCK:
         _IN_FLIGHT_USERS.clear()
         _DAILY_COOLDOWN_UNTIL = 0.0
         _DAILY_COOLDOWN_MESSAGE = None
+        _DAILY_COOLDOWN_CATEGORY = "daily_quota_exhausted"
 
 
-def _set_daily_cooldown(user_message: str, duration_seconds: float = 25.0) -> None:
-    global _DAILY_COOLDOWN_UNTIL, _DAILY_COOLDOWN_MESSAGE
+def _set_daily_cooldown(
+    user_message: str,
+    duration_seconds: float = 25.0,
+    category: str = "daily_quota_exhausted",
+) -> None:
+    global _DAILY_COOLDOWN_UNTIL, _DAILY_COOLDOWN_MESSAGE, _DAILY_COOLDOWN_CATEGORY
     with _IN_FLIGHT_LOCK:
         _DAILY_COOLDOWN_UNTIL = time.monotonic() + duration_seconds
         _DAILY_COOLDOWN_MESSAGE = user_message
+        _DAILY_COOLDOWN_CATEGORY = category
 
 _ALLOWED_SVG_TAGS = {
     "svg",
@@ -749,6 +775,29 @@ def _parse_duration_seconds(raw_val: Optional[str]) -> Optional[float]:
     return round(total, 3) if matched else None
 
 
+def _scrub_secret_keys(text: str) -> str:
+    """Redacts API key prefixes before logging or exposing diagnostic excerpts."""
+    return _API_KEY_SCRUB_RE.sub("[REDACTED_KEY]", text or "")
+
+
+def _format_wait_duration_short(seconds: Optional[float]) -> str:
+    """Formats a reset wait window into a concise human-readable duration."""
+    if seconds is None or seconds <= 0:
+        return ""
+    total_secs = int(round(seconds))
+    hours, rem = divmod(total_secs, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours > 0 and mins > 0:
+        return f"{hours}h {mins}m"
+    if hours > 0:
+        return f"{hours}h"
+    if mins > 0 and secs > 0:
+        return f"{mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m"
+    return f"{max(1, secs)}s"
+
+
 def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
     """
     Inspects Groq SDK exception status code, response headers, and body cleanly
@@ -771,13 +820,17 @@ def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
     err_type = str(err_obj.get("type") or type(exc).__name__)
     err_code = str(err_obj.get("code") or "")
     raw_msg = str(err_obj.get("message") or str(exc) or "")
-    # Redact any key pattern just in case
-    safe_raw_msg = re.sub(r"\b(gsk_|sk-|AIzaSy)[A-Za-z0-9_\-]{6,}\b", "[REDACTED_KEY]", raw_msg)
+    safe_raw_msg = _scrub_secret_keys(raw_msg)
     low = f"{err_type} {err_code} {safe_raw_msg}".lower()
+    # Strip URLs (e.g. Groq upgrade link https://console.groq.com/settings/billing) before keyword matching
+    low_no_urls = re.sub(r"https?://\S+", " ", low)
 
     retry_after = _parse_duration_seconds(hdrs.get("retry-after"))
     body_wait = None
-    m_wait = re.search(r"try again in\s+([0-9hms.\s]+?)(?:\.|$|\s+need more|\s+visit)", low)
+    m_wait = re.search(
+        r"try again in\s+([0-9]+(?:\.[0-9]+)?(?:ms|[hms])(?:\s*[0-9]+(?:\.[0-9]+)?(?:ms|[hms]))*)",
+        low,
+    )
     if m_wait:
         body_wait = _parse_duration_seconds(m_wait.group(1).strip())
     effective_wait = retry_after if retry_after is not None else body_wait
@@ -785,9 +838,11 @@ def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
     limit_req = hdrs.get("x-ratelimit-limit-requests")
     rem_req = hdrs.get("x-ratelimit-remaining-requests")
     reset_req = hdrs.get("x-ratelimit-reset-requests")
+    reset_req_seconds = _parse_duration_seconds(reset_req)
     limit_tok = hdrs.get("x-ratelimit-limit-tokens")
     rem_tok = hdrs.get("x-ratelimit-remaining-tokens")
     reset_tok = hdrs.get("x-ratelimit-reset-tokens")
+    reset_tok_seconds = _parse_duration_seconds(reset_tok)
 
     diag = {
         "http_status": status_code,
@@ -797,57 +852,139 @@ def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
         "limit_requests": limit_req,
         "remaining_requests": rem_req,
         "reset_requests": reset_req,
+        "reset_requests_seconds": reset_req_seconds,
         "limit_tokens": limit_tok,
         "remaining_tokens": rem_tok,
         "reset_tokens": reset_tok,
+        "reset_tokens_seconds": reset_tok_seconds,
+        "limit_scope": None,
+        "fallback_eligible": False,
         "safe_message": safe_raw_msg[:300],
     }
 
-    # 1. Invalid / missing server API key
-    if status_code == 401 or isinstance(exc, AuthenticationError) or "invalid_api_key" in low or "invalid api key" in low:
+    # 1. Invalid / missing server API key (never fallback to mask server misconfiguration)
+    if (
+        status_code == 401
+        or isinstance(exc, AuthenticationError)
+        or "invalid_api_key" in low_no_urls
+        or "invalid api key" in low_no_urls
+    ):
         return {
             **diag,
             "category": "invalid_api_key",
             "retryable": False,
+            "fallback_eligible": False,
             "client_status": 503,
             "user_message": "AI Study Tutor server authentication failed (invalid or revoked Groq API key). Update GROQ_API_KEY on the backend.",
         }
 
-    # 2. Billing / account credit quota exhaustion
-    if status_code == 402 or any(
-        term in low
-        for term in (
-            "insufficient_quota",
-            "billing",
-            "credit balance",
-            "payment required",
-            "spend limit",
-            "exceeded your current quota",
-            "organization has been",
-            "account deactivated",
+    # 2. Malformed / bad request / unsupported parameter (never fallback blindly)
+    if (
+        (isinstance(status_code, int) and status_code in (400, 404, 422))
+        or any(
+            term in low_no_urls
+            for term in (
+                "invalid_request_error",
+                "malformed",
+                "context_length_exceeded",
+                "unsupported model",
+                "model_not_found",
+            )
         )
     ):
         return {
             **diag,
-            "category": "billing_quota_exhausted",
+            "category": "malformed_request",
             "retryable": False,
+            "fallback_eligible": False,
+            "client_status": 400,
+            "user_message": f"Study assistant request could not be processed ({err_type}). Please rephrase or simplify your question.",
+        }
+
+    is_rate = (
+        status_code == 429
+        or isinstance(exc, RateLimitError)
+        or err_code == "rate_limit_exceeded"
+        or "rate_limit" in low_no_urls
+        or "rate limit" in low_no_urls
+        or "too many requests" in low_no_urls
+    )
+
+    # 3. Genuine billing / account credit quota exhaustion (NEVER classify HTTP 429 as billing)
+    is_genuine_billing = status_code == 402 or (
+        not is_rate
+        and any(
+            term in low_no_urls
+            for term in (
+                "insufficient_quota",
+                "insufficient credits",
+                "credit balance",
+                "payment required",
+                "billing hard limit",
+                "spend limit",
+                "exceeded your current quota",
+                "organization has been",
+                "account deactivated",
+                "account suspended",
+            )
+        )
+    )
+    if is_genuine_billing:
+        return {
+            **diag,
+            "category": "billing_quota_exhausted",
+            "limit_scope": "billing",
+            "retryable": False,
+            "fallback_eligible": True,
             "client_status": 402,
             "user_message": "AI provider billing or account quota has been exhausted. Check your Groq billing plan or credits.",
         }
 
-    # 3. Daily request/token quota exhaustion (RPD / TPD)
-    is_rate = status_code == 429 or isinstance(exc, RateLimitError) or "rate_limit" in low or "rate limit" in low or "too many requests" in low
-    is_daily = (
+    # 4. Daily token/request quota exhaustion (TPD / RPD)
+    is_daily_tpd = (
+        "tokens per day" in low_no_urls
+        or "(tpd)" in low_no_urls
+        or bool(re.search(r"\btpd\b", low_no_urls))
+    )
+    is_daily_rpd = (
         rem_req == "0"
-        or any(term in low for term in ("requests per day", "tokens per day", "(rpd)", "(tpd)", "daily limit"))
+        or "requests per day" in low_no_urls
+        or "(rpd)" in low_no_urls
+        or bool(re.search(r"\brpd\b", low_no_urls))
+    )
+    is_daily = (
+        is_daily_tpd
+        or is_daily_rpd
+        or "daily limit" in low_no_urls
         or (is_rate and effective_wait is not None and effective_wait > 60.0)
     )
     if is_rate and is_daily:
+        if is_daily_tpd:
+            wait_secs = effective_wait if (effective_wait and effective_wait > 60.0) else reset_tok_seconds
+            wait_label = _format_wait_duration_short(wait_secs)
+            wait_suffix = f" (in ~{wait_label})" if wait_label else (f" (in {reset_req})" if reset_req else "")
+            return {
+                **diag,
+                "category": "daily_quota_exhausted",
+                "limit_scope": "tpd",
+                "retryable": False,
+                "fallback_eligible": True,
+                "client_status": 429,
+                "user_message": (
+                    f"Your Groq daily token limit has been reached. Please try again after the quota resets{wait_suffix}."
+                ),
+            }
         reset_hint = f" (resets in {reset_req})" if reset_req else ""
+        if not reset_hint and effective_wait:
+            wait_label = _format_wait_duration_short(effective_wait)
+            if wait_label:
+                reset_hint = f" (resets in ~{wait_label})"
         return {
             **diag,
             "category": "daily_quota_exhausted",
+            "limit_scope": "rpd" if is_daily_rpd else "daily",
             "retryable": False,
+            "fallback_eligible": True,
             "client_status": 429,
             "user_message": (
                 f"Daily AI Study Tutor request quota has been reached on Groq{reset_hint}. "
@@ -855,14 +992,30 @@ def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
             ),
         }
 
-    # 4. Single prompt + completion exceeds per-minute TPM cap
+    # 5. Single prompt + completion exceeds per-minute TPM cap
     if status_code == 413 or (
-        is_rate and ("request too large" in low or "payload too large" in low or ("requested" in low and "limit" in low and "tokens per minute" in low and effective_wait is None))
+        is_rate
+        and (
+            "request too large" in low_no_urls
+            or "payload too large" in low_no_urls
+            or (
+                "requested" in low_no_urls
+                and "limit" in low_no_urls
+                and (
+                    "tokens per minute" in low_no_urls
+                    or "(tpm)" in low_no_urls
+                    or bool(re.search(r"\btpm\b", low_no_urls))
+                )
+                and (effective_wait is None or effective_wait == 0)
+            )
+        )
     ):
         return {
             **diag,
             "category": "request_too_large_tpm",
+            "limit_scope": "tpm_size",
             "retryable": False,
+            "fallback_eligible": True,
             "client_status": 429,
             "user_message": (
                 "This request and attached study context exceeded Groq's 8,000 tokens-per-minute model limit. "
@@ -870,24 +1023,34 @@ def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
             ),
         }
 
-    # 5. Concurrent request limit
-    if is_rate and any(term in low for term in ("concurrent", "in flight", "parallel")):
+    # 6. Concurrent request limit
+    if is_rate and any(term in low_no_urls for term in ("concurrent", "in flight", "parallel")):
         return {
             **diag,
             "category": "concurrent_rate_limit",
+            "limit_scope": "concurrent",
             "retryable": True,
+            "fallback_eligible": True,
             "client_status": 429,
             "user_message": "Too many simultaneous AI Study Tutor requests are running. Wait a moment and retry.",
         }
 
-    # 6. Temporary per-minute TPM / RPM rate limit
+    # 7. Temporary per-minute TPM / RPM rate limit
     if is_rate:
-        if any(term in low for term in ("tokens per minute", "(tpm)", "tokens")):
+        if (
+            "tokens per minute" in low_no_urls
+            or "(tpm)" in low_no_urls
+            or bool(re.search(r"\btpm\b", low_no_urls))
+            or err_type == "tokens"
+            or "tokens" in low_no_urls
+        ):
             wait_hint = f" (~{max(1, round(effective_wait))}s)" if effective_wait and effective_wait <= 60 else ""
             return {
                 **diag,
                 "category": "temporary_tpm_rate_limit",
+                "limit_scope": "tpm",
                 "retryable": True,
+                "fallback_eligible": True,
                 "client_status": 429,
                 "user_message": (
                     f"AI Study Tutor reached Groq's per-minute token limit{wait_hint}. Please wait a few seconds before sending again."
@@ -896,21 +1059,24 @@ def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
         return {
             **diag,
             "category": "temporary_rpm_rate_limit",
+            "limit_scope": "rpm",
             "retryable": True,
+            "fallback_eligible": True,
             "client_status": 429,
             "user_message": "AI Study Tutor reached Groq's per-minute request limit. Please wait a few seconds and retry.",
         }
 
-    # 7. Provider outage / timeout / connection error
+    # 8. Provider outage / timeout / connection error
     if (
         isinstance(exc, (APIConnectionError, APITimeoutError))
         or (isinstance(status_code, int) and status_code >= 500)
-        or any(term in low for term in ("timeout", "timed out", "temporarily unavailable", "bad gateway", "service unavailable", "overloaded"))
+        or any(term in low_no_urls for term in ("timeout", "timed out", "temporarily unavailable", "bad gateway", "service unavailable", "overloaded"))
     ):
         return {
             **diag,
             "category": "provider_outage",
             "retryable": True,
+            "fallback_eligible": True,
             "client_status": 503,
             "user_message": "The AI provider (Groq) is temporarily unavailable or timed out. Please try again in a moment.",
         }
@@ -919,9 +1085,126 @@ def _analyze_groq_error(exc: Exception) -> Dict[str, Any]:
         **diag,
         "category": "provider_error",
         "retryable": False,
+        "fallback_eligible": False,
         "client_status": 502,
         "user_message": f"Study assistant request failed ({err_type}). Please try again.",
     }
+
+
+def _get_gemini_study_api_key() -> str:
+    """Reads GEMINI_API_KEY strictly from backend environment."""
+    return (os.getenv("GEMINI_API_KEY") or "").strip()
+
+
+def _get_gemini_study_model() -> str:
+    """Returns configured Gemini secondary model name (defaults to gemini-3.1-flash-lite)."""
+    return (os.getenv("GEMINI_STUDY_MODEL") or GEMINI_STUDY_DEFAULT_MODEL).strip() or GEMINI_STUDY_DEFAULT_MODEL
+
+
+def _get_gemini_study_client(api_key: str) -> Any:
+    """Constructs a bounded-timeout Google GenAI SDK client for Study Mode fallback."""
+    return genai.Client(
+        api_key=api_key,
+        http_options=genai_types.HttpOptions(timeout=GEMINI_STUDY_TIMEOUT_MS),
+    )
+
+
+def _analyze_gemini_error(exc: Exception) -> Dict[str, Any]:
+    """Classifies Gemini SDK errors safely without exposing GEMINI_API_KEY."""
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    safe_msg = _scrub_secret_keys(str(exc) or "")
+    low = safe_msg.lower()
+
+    if isinstance(exc, ValueError) or status_code == 400 or "api_key_invalid" in low or "api key not valid" in low or status_code in (401, 403):
+        if status_code in (401, 403) or "api_key_invalid" in low or "api key not valid" in low or "permission_denied" in low:
+            return {
+                "http_status": status_code or 401,
+                "category": "gemini_invalid_api_key",
+                "client_status": 503,
+                "user_message": "Gemini authentication failed",
+                "safe_message": safe_msg[:260],
+            }
+        return {
+            "http_status": status_code or 400,
+            "category": "gemini_bad_request",
+            "client_status": 400,
+            "user_message": "Gemini rejected the request format",
+            "safe_message": safe_msg[:260],
+        }
+
+    if status_code == 402 or "billing" in low or "payment required" in low:
+        return {
+            "http_status": 402,
+            "category": "gemini_billing_quota",
+            "client_status": 503,
+            "user_message": "Gemini account quota/billing limit reached",
+            "safe_message": safe_msg[:260],
+        }
+
+    if status_code == 429 or "429" in safe_msg or "resource_exhausted" in low or "quota exceeded" in low or "rate limit" in low:
+        return {
+            "http_status": 429,
+            "category": "gemini_rate_limit",
+            "client_status": 429,
+            "user_message": "Gemini rate or quota limit reached",
+            "safe_message": safe_msg[:260],
+        }
+
+    return {
+        "http_status": status_code or 503,
+        "category": "gemini_unavailable",
+        "client_status": 503,
+        "user_message": "Gemini service temporarily unavailable",
+        "safe_message": safe_msg[:260],
+    }
+
+
+def _extract_gemini_text(response: Any) -> str:
+    """Safely extracts response text from google-genai GenerateContentResponse."""
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    candidates = getattr(response, "candidates", None) or []
+    parts_out: List[str] = []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            pt = getattr(part, "text", None)
+            if isinstance(pt, str) and pt.strip():
+                parts_out.append(pt.strip())
+    return "\n".join(parts_out).strip()
+
+
+def _invoke_gemini_study_llm(
+    prompt_text: str,
+    *,
+    system_instruction: str = STUDY_SYSTEM_PROMPT,
+    use_json_mode: bool = True,
+    max_tokens: int = GEMINI_STUDY_COMPLETION_TOKENS,
+) -> Tuple[str, str]:
+    """
+    Executes a single non-looping Study Mode completion against Google Gemini fallback.
+    Never retries Groq or loops recursively.
+    """
+    api_key = _get_gemini_study_api_key()
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY is not configured.")
+    model_name = _get_gemini_study_model()
+    gem_client = _get_gemini_study_client(api_key)
+    cfg_kwargs: Dict[str, Any] = {
+        "system_instruction": system_instruction,
+        "max_output_tokens": max(256, max_tokens),
+    }
+    if use_json_mode:
+        cfg_kwargs["response_mime_type"] = "application/json"
+    cfg = genai_types.GenerateContentConfig(**cfg_kwargs)
+    response = gem_client.models.generate_content(
+        model=model_name,
+        contents=prompt_text,
+        config=cfg,
+    )
+    return _extract_gemini_text(response), model_name
 
 
 def _select_study_max_tokens(constraints: Dict[str, Any]) -> int:
@@ -1194,6 +1477,7 @@ def _generate_compact_diagram(
     query: str,
     subject: str,
     preferred_type: str,
+    provider: str = "groq",
 ) -> Optional[Dict[str, Any]]:
     """Generates a standalone compact diagram when an answer succeeded without a valid diagram."""
     fmt_hint = (
@@ -1206,26 +1490,32 @@ def _generate_compact_diagram(
         f"{fmt_hint}\n"
         "Respond ONLY with JSON: {\"type\": \"svg\" or \"mermaid\", \"title\": \"Short Title\", \"code\": \"...\", \"caption\": \"Short caption\"}"
     )
+    system_msg = "You generate clean, labeled, compact educational diagrams in valid JSON only."
     try:
-        comp = client.chat.completions.create(
-            model=RAG_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You generate clean, labeled, compact educational diagrams in valid JSON only.",
-                },
-                {"role": "user", "content": diag_prompt},
-            ],
-            response_format={"type": "json_object"},
-            max_completion_tokens=1500,
-        )
-        raw = (comp.choices[0].message.content or "").strip()
+        if provider == "gemini":
+            raw, _ = _invoke_gemini_study_llm(
+                diag_prompt,
+                system_instruction=system_msg,
+                use_json_mode=True,
+                max_tokens=1500,
+            )
+        else:
+            comp = client.chat.completions.create(
+                model=RAG_MODEL,
+                messages=[
+                    {"role": "system", "content": system_msg},
+                    {"role": "user", "content": diag_prompt},
+                ],
+                response_format={"type": "json_object"},
+                max_completion_tokens=1500,
+            )
+            raw = (comp.choices[0].message.content or "").strip()
         if not raw:
             return None
         parsed = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip())
         return parsed if isinstance(parsed, dict) else None
     except Exception as exc:
-        logger.warning("Compact fallback diagram generation failed cleanly: %s", type(exc).__name__)
+        logger.warning("Compact fallback diagram generation failed cleanly (provider=%s): %s", provider, type(exc).__name__)
         return None
 
 
@@ -1394,20 +1684,24 @@ def ask_study_assistant(
     else:
         refs_payload = {"status": "not_requested", "topic": "", "message": None, "items": []}
 
-    raw_client = get_groq_client()
-    client = _disable_sdk_retries(raw_client)
-
-    global _DAILY_COOLDOWN_UNTIL, _DAILY_COOLDOWN_MESSAGE
+    global _DAILY_COOLDOWN_UNTIL, _DAILY_COOLDOWN_MESSAGE, _DAILY_COOLDOWN_CATEGORY
+    gemini_configured = bool(_get_gemini_study_api_key())
+    skip_groq_for_cooldown = False
     now_mono = time.monotonic()
     with _IN_FLIGHT_LOCK:
         if _DAILY_COOLDOWN_UNTIL > now_mono and _DAILY_COOLDOWN_MESSAGE:
             rem_cd = max(1.0, round(_DAILY_COOLDOWN_UNTIL - now_mono, 1))
-            raise StudyAssistantError(
-                _DAILY_COOLDOWN_MESSAGE,
-                http_status=429,
-                category="daily_quota_exhausted",
-                retry_after_seconds=rem_cd,
-            )
+            if not gemini_configured:
+                raise StudyAssistantError(
+                    _DAILY_COOLDOWN_MESSAGE,
+                    http_status=402 if _DAILY_COOLDOWN_CATEGORY == "billing_quota_exhausted" else 429,
+                    category=_DAILY_COOLDOWN_CATEGORY,
+                    retry_after_seconds=rem_cd,
+                    fallback_eligible=True,
+                    provider="groq",
+                    model=RAG_MODEL,
+                )
+            skip_groq_for_cooldown = True
         prev_started = _IN_FLIGHT_USERS.get(owner_user_id)
         if prev_started is not None and (now_mono - prev_started) < 95.0:
             raise StudyAssistantError(
@@ -1468,14 +1762,10 @@ def ask_study_assistant(
 
         target_max_tokens = _select_study_max_tokens(constraints)
         est_prompt_tokens = (len(STUDY_SYSTEM_PROMPT) + len(user_prompt)) // 4
-        logger.info(
-            "Study Mode Groq request (model=%s, subject=%s, sources=%d, est_prompt_tokens=%d, max_completion_tokens=%d)",
-            RAG_MODEL,
-            resolved_subject,
-            len(retrieved_sources),
-            est_prompt_tokens,
-            target_max_tokens,
-        )
+        t_start = time.monotonic()
+        active_provider = "groq"
+        active_model = RAG_MODEL
+        client: Any = None
 
         def _invoke_study_llm(prompt_text: str, use_json_mode: bool = True, max_tokens: int = target_max_tokens) -> str:
             kwargs: Dict[str, Any] = {
@@ -1499,10 +1789,12 @@ def ask_study_assistant(
                         raise
                     diag = _analyze_groq_error(llm_exc)
                     logger.warning(
-                        "Study Mode Groq error (attempt=%d/%d, category=%s, status=%s, err_type=%s, err_code=%s, retry_after=%s, rem_req=%s/%s, rem_tok=%s/%s, msg=%s)",
+                        "Study Mode Groq error (provider=groq, model=%s, attempt=%d/%d, category=%s, scope=%s, status=%s, err_type=%s, err_code=%s, retry_after=%s, rem_req=%s/%s, rem_tok=%s/%s, fallback_eligible=%s, msg=%s)",
+                        RAG_MODEL,
                         attempt + 1,
                         max_attempts,
                         diag["category"],
+                        diag.get("limit_scope"),
                         diag["http_status"],
                         diag["error_type"],
                         diag["error_code"],
@@ -1511,10 +1803,15 @@ def ask_study_assistant(
                         diag["limit_requests"],
                         diag["remaining_tokens"],
                         diag["limit_tokens"],
+                        diag["fallback_eligible"],
                         diag["safe_message"],
                     )
-                    if diag["category"] == "daily_quota_exhausted":
-                        _set_daily_cooldown(diag["user_message"], duration_seconds=25.0)
+                    if diag["category"] in ("daily_quota_exhausted", "billing_quota_exhausted"):
+                        _set_daily_cooldown(
+                            diag["user_message"],
+                            duration_seconds=25.0,
+                            category=diag["category"],
+                        )
 
                     should_retry = (
                         diag["retryable"]
@@ -1527,6 +1824,9 @@ def ask_study_assistant(
                             http_status=diag["client_status"],
                             category=diag["category"],
                             retry_after_seconds=diag["retry_after_seconds"],
+                            fallback_eligible=bool(diag.get("fallback_eligible")),
+                            provider="groq",
+                            model=RAG_MODEL,
                         ) from llm_exc
 
                     if diag["retry_after_seconds"] is not None:
@@ -1541,27 +1841,105 @@ def ask_study_assistant(
                 "AI Study Tutor failed after bounded retries. Please try again shortly.",
                 http_status=429,
                 category="temporary_rate_limit",
+                fallback_eligible=True,
+                provider="groq",
+                model=RAG_MODEL,
             )
 
-        try:
-            raw_content = _invoke_study_llm(user_prompt, use_json_mode=True)
-        except StudyAssistantError:
-            raise
-        except Exception as json_exc:
-            if "json_validate_failed" in str(json_exc).lower():
-                logger.info("Study Mode json_object validation failed; retrying once cleanly without strict response_format.")
-                raw_content = _invoke_study_llm(user_prompt, use_json_mode=False)
-            else:
-                diag = _analyze_groq_error(json_exc)
+        def _run_gemini_fallback_once(reason: str, primary_err: StudyAssistantError) -> Tuple[str, str, str]:
+            gem_model = _get_gemini_study_model()
+            logger.warning(
+                "Study Mode switching to secondary provider (from_provider=groq, from_model=%s, reason=%s, http_status=%s, to_provider=gemini, to_model=%s)",
+                RAG_MODEL,
+                reason,
+                primary_err.http_status,
+                gem_model,
+            )
+            try:
+                gem_text, used_gem_model = _invoke_gemini_study_llm(
+                    user_prompt,
+                    use_json_mode=True,
+                    max_tokens=max(target_max_tokens, GEMINI_STUDY_COMPLETION_TOKENS),
+                )
+                return gem_text, "gemini", used_gem_model
+            except Exception as gem_exc:
+                gem_diag = _analyze_gemini_error(gem_exc)
+                logger.error(
+                    "Study Mode secondary provider failed (provider=gemini, model=%s, category=%s, status=%s, msg=%s)",
+                    gem_model,
+                    gem_diag["category"],
+                    gem_diag["http_status"],
+                    gem_diag["safe_message"],
+                )
+                combined_status = 429 if (primary_err.http_status == 429 and gem_diag["client_status"] == 429) else 503
                 raise StudyAssistantError(
-                    diag["user_message"],
-                    http_status=diag["client_status"],
-                    category=diag["category"],
-                    retry_after_seconds=diag["retry_after_seconds"],
-                ) from json_exc
+                    f"{primary_err.user_message} Secondary Gemini fallback was also unavailable ({gem_diag['user_message']}).",
+                    http_status=combined_status,
+                    category="both_providers_unavailable",
+                    retry_after_seconds=primary_err.retry_after_seconds,
+                    fallback_eligible=False,
+                    provider="gemini",
+                    model=gem_model,
+                ) from gem_exc
+
+        if skip_groq_for_cooldown:
+            cooldown_err = StudyAssistantError(
+                _DAILY_COOLDOWN_MESSAGE or "Your Groq daily token limit has been reached. Please try again after the quota resets.",
+                http_status=402 if _DAILY_COOLDOWN_CATEGORY == "billing_quota_exhausted" else 429,
+                category=_DAILY_COOLDOWN_CATEGORY,
+                retry_after_seconds=max(1.0, round(_DAILY_COOLDOWN_UNTIL - now_mono, 1)),
+                fallback_eligible=True,
+                provider="groq",
+                model=RAG_MODEL,
+            )
+            raw_content, active_provider, active_model = _run_gemini_fallback_once("groq_daily_cooldown", cooldown_err)
+        else:
+            raw_client = get_groq_client()
+            client = _disable_sdk_retries(raw_client)
+            logger.info(
+                "Study Mode Groq request (provider=groq, model=%s, subject=%s, sources=%d, est_prompt_tokens=%d, max_completion_tokens=%d)",
+                RAG_MODEL,
+                resolved_subject,
+                len(retrieved_sources),
+                est_prompt_tokens,
+                target_max_tokens,
+            )
+            try:
+                try:
+                    raw_content = _invoke_study_llm(user_prompt, use_json_mode=True)
+                except StudyAssistantError:
+                    raise
+                except Exception as json_exc:
+                    if "json_validate_failed" in str(json_exc).lower():
+                        logger.info("Study Mode json_object validation failed; retrying once cleanly without strict response_format.")
+                        raw_content = _invoke_study_llm(user_prompt, use_json_mode=False)
+                    else:
+                        diag = _analyze_groq_error(json_exc)
+                        raise StudyAssistantError(
+                            diag["user_message"],
+                            http_status=diag["client_status"],
+                            category=diag["category"],
+                            retry_after_seconds=diag["retry_after_seconds"],
+                            fallback_eligible=bool(diag.get("fallback_eligible")),
+                            provider="groq",
+                            model=RAG_MODEL,
+                        ) from json_exc
+            except StudyAssistantError as groq_err:
+                if groq_err.fallback_eligible and _get_gemini_study_api_key():
+                    raw_content, active_provider, active_model = _run_gemini_fallback_once(groq_err.category, groq_err)
+                else:
+                    logger.error(
+                        "Study Mode request failed without fallback (provider=groq, model=%s, category=%s, status=%s, fallback_eligible=%s, gemini_configured=%s)",
+                        RAG_MODEL,
+                        groq_err.category,
+                        groq_err.http_status,
+                        groq_err.fallback_eligible,
+                        bool(_get_gemini_study_api_key()),
+                    )
+                    raise
 
         if not raw_content:
-            logger.warning("Study Mode Groq returned empty content (model=%s, max_tokens=%d).", RAG_MODEL, target_max_tokens)
+            logger.warning("Study Mode provider returned empty content (provider=%s, model=%s, max_tokens=%d).", active_provider, active_model, target_max_tokens)
 
         data = _parse_or_recover_study_json(raw_content, resolved_subject)
 
@@ -1612,6 +1990,7 @@ def ask_study_assistant(
                 query=clean_query,
                 subject=resolved_subject,
                 preferred_type=constraints.get("diagram_preference", "svg"),
+                provider=active_provider,
             )
             if fallback_diag:
                 diagram_obj = _sanitize_diagram_payload(fallback_diag, constraints)
@@ -1622,11 +2001,23 @@ def ask_study_assistant(
         if effective_source_mode == "sources_only":
             used_general = False
 
+        elapsed_ms = int(round((time.monotonic() - t_start) * 1000))
+        logger.info(
+            "Study Mode response completed (provider=%s, model=%s, subject=%s, elapsed_ms=%d, cited_sources=%d)",
+            active_provider,
+            active_model,
+            final_subject,
+            elapsed_ms,
+            len(citations),
+        )
+
         origin_breakdown = {
             "mode": effective_source_mode,
             "used_sources": bool(citations),
             "used_general_knowledge": bool(used_general),
             "used_external_references": bool(refs_payload.get("items")),
+            "ai_provider": active_provider,
+            "ai_model": active_model,
         }
 
         result = {
@@ -1637,6 +2028,8 @@ def ask_study_assistant(
             "source_citations": citations,
             "references": refs_payload,
             "origin_breakdown": origin_breakdown,
+            "ai_provider": active_provider,
+            "ai_model": active_model,
             "session_id": clean_session,
         }
         saved = _save_study_message(owner_user_id, clean_session, result, db_path=db_path)
